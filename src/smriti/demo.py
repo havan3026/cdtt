@@ -10,7 +10,7 @@ from smriti.ingest import IngestResult, ingest_file
 
 
 def load_manifest(dataset_dir: Path, app: App) -> list[IngestResult]:
-    manifest = json.loads((dataset_dir / "manifest.json").read_text())
+    manifest = json.loads((dataset_dir / "manifest.json").read_text(encoding="utf-8"))
     return [
         ingest_file(dataset_dir / entry["path"], app.db, app.vault, course=entry.get("course"),
                     semester=entry.get("semester"),

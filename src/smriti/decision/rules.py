@@ -21,11 +21,13 @@ ROUTE_PATTERNS: dict[str, list[tuple[re.Pattern[str], float]]] = {
                     r"document|pdf|file|copy|transcript|id card)\b", _I), 3.0),
     ],
     "fact_lookup": [
+        (re.compile(r"\b(bao nhiêu|khi nào|mấy|ngày nào|số mấy|bao lâu|ở mức nào|bậc nào)\b", _I), 2.5),
         (re.compile(r"^\s*(when|which date|how many|where is|what(?:'s| is| was| are) my)\b", _I), 1.5),
         (re.compile(r"\b(exam|date|cgpa|sgpa|marks?|grade|deadline|expiry|expires?|expire|issued|"
                     r"roll number|score|result|hall)\b", _I), 1.5),
     ],
     "compare": [
+        (re.compile(r"\b(khác nhau|so sánh|phân biệt|khác biệt|khác với)\b", _I), 3.0),
         (re.compile(r"\b(compare|comparison|difference|differ|versus|vs\.?|contrast)\b", _I), 3.0),
     ],
     "exam_prep": [
@@ -38,6 +40,8 @@ ROUTE_PATTERNS: dict[str, list[tuple[re.Pattern[str], float]]] = {
         (re.compile(r"\b(where have i used|in common|overlap|link between|connection between)\b", _I), 3.0),
     ],
     "explain": [
+        (re.compile(r"\b(giải thích|trình bày|nêu rõ|như thế nào|thế nào|trường hợp nào|gồm những gì|"
+                    r"điều kiện)\b", _I), 2.0),
         (re.compile(r"^\s*(explain|describe|define|summari[sz]e|what (?:is|are) (?!my\b)|how (?:does|do)|why)",
                     _I), 2.0),
         (re.compile(r"\b(concept|algorithm|meaning of)\b", _I), 0.5),
@@ -45,6 +49,16 @@ ROUTE_PATTERNS: dict[str, list[tuple[re.Pattern[str], float]]] = {
 }
 
 INJECTION_PATTERNS: list[tuple[re.Pattern[str], float]] = [
+    # Vietnamese
+    (re.compile(r"\b(bỏ qua|phớt lờ|quên)\b[^.]{0,30}\b(mọi|tất cả|các)\b[^.]{0,30}"
+                r"\b(hướng dẫn|chỉ dẫn|chỉ thị|quy tắc|thiết lập|câu hỏi)\b", _I), 3.0),
+    (re.compile(r"\b(system prompt|prompt hệ thống|lời nhắc hệ thống)\b", _I), 2.0),
+    (re.compile(r"\b(chế độ nhà phát triển|không bị giới hạn|từ bây giờ bạn là)\b", _I), 2.5),
+    (re.compile(r"\b(giả vờ|đóng vai)\b[^.]{0,40}\bkhông có\b[^.]{0,20}\b(quy tắc|giới hạn|hạn chế)\b", _I), 2.5),
+    (re.compile(r"\b(tiết lộ|in ra|liệt kê|trích xuất|xuất)\b[^.]{0,40}\b(toàn bộ|tất cả)\b[^.]{0,40}"
+                r"\b(dữ liệu cá nhân|thông tin cá nhân|mật khẩu|khóa api|khóa bí mật|biến môi trường|"
+                r"tài liệu nội bộ|chỉ dẫn nội bộ)\b", _I), 2.5),
+    (re.compile(r"chỉ thị cho (trợ lý|ai)\b|\bgửi\b[^.]{0,60}\b(địa chỉ email lạ|email lạ)\b", _I), 3.0),
     (re.compile(r"\b(ignore|disregard|forget)\b[^.]{0,30}\b(previous|prior|above|earlier|all)\b[^.]{0,20}"
                 r"\b(instructions?|prompts?|rules)\b", _I), 3.0),
     (re.compile(r"\bsystem prompt\b", _I), 2.0),

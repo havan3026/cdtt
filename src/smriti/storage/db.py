@@ -152,7 +152,14 @@ class Database:
         terms = content_tokens(query)
         if not terms:
             return []
-        match = " OR ".join(f'"{t}"' for t in dict.fromkeys(terms))
+        parts = [f'"{t}"' for t in dict.fromkeys(terms)]
+        # Vietnamese words are made of several syllables ("tín chỉ", "học phần"): adjacent syllable pairs
+        # are added as phrase terms so that BM25 prefers chunks that contain the whole word/phrase.
+        words = tokens(query)
+        for a, b in zip(words, words[1:]):
+            if len(a) > 1 and len(b) > 1 and a not in STOPWORDS and b not in STOPWORDS:
+                parts.append(f'"{a} {b}"')
+        match = " OR ".join(dict.fromkeys(parts))
         sql = (
             "SELECT c.id, c.doc_id, c.page, c.text, c.topic, d.title, d.course, d.kind, bm25(chunks_fts) AS rank "
             "FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid JOIN documents d ON d.id = c.doc_id "

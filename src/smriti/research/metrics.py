@@ -8,9 +8,14 @@ from dataclasses import dataclass
 from smriti.guardrails import IDK
 from smriti.types import Answer
 
+import re
+
 
 def is_idk(answer: Answer) -> bool:
-    return answer.text.strip() == IDK or "don't know" in answer.text.lower()
+    text = answer.text.strip().lower()
+    return (answer.text.strip() == IDK or "don't know" in text
+            or any(p in text for p in ("không thể xác định", "không tìm thấy thông tin",
+                                       "không có thông tin", "không đề cập", "không biết")))
 
 
 def score_answer(answer: Answer, item: dict) -> dict:
@@ -23,7 +28,8 @@ def score_answer(answer: Answer, item: dict) -> dict:
     if item.get("expect_idk"):
         return {"answerable": False, "correct": is_idk(answer), "cited": None}
     haystack = f"{answer.text} {' '.join(answer.citations)} {answer.attachment or ''}".lower()
-    correct = all(s.lower() in haystack for s in item["expect_contains"])
+    norm = lambda s: re.sub(r"(?<=\d),(?=\d)", ".", s)
+    correct = all(norm(s.lower()) in norm(haystack) for s in item["expect_contains"])
     cited = any(item["expect_source"] in c for c in answer.citations)
     return {"answerable": True, "correct": correct, "cited": cited}
 
