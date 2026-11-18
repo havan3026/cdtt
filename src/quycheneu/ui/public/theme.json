@@ -1,0 +1,17 @@
+{
+  "custom_fonts": [],
+  "variables": {
+    "light": {
+      "--font-sans": "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+      "--primary": "208 100% 30%",
+      "--primary-foreground": "0 0% 100%",
+      "--ring": "208 100% 30%"
+    },
+    "dark": {
+      "--font-sans": "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+      "--primary": "208 85% 48%",
+      "--primary-foreground": "0 0% 100%",
+      "--ring": "208 85% 48%"
+    }
+  }
+}

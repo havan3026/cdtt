@@ -2,6 +2,7 @@
 /data/
 /vault/
 /uploads/
+/.quycheneu/
 *.key
 .env
 .env.*
@@ -25,13 +26,13 @@ node_modules/
 
 # Tooling / generated
 **/.chainlit/*
-!src/smriti/ui/.chainlit/config.toml
+!src/quycheneu/ui/.chainlit/config.toml
 .files/
 .ruff_cache/
 *.egg-info/
 evals/results/
 /data-demo/
-/smriti-demo/
+/quycheneu-demo/
 
 # Private, local-only documents (synopsis, deck, archives)
 docs/SYNOPSIS.md
