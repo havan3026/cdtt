@@ -1,0 +1,23 @@
+/* Học vụ NEU: nhận diện xanh #00528C lấy từ logo. Không dùng phông hay tài nguyên bên ngoài. */
+body::before {
+  content: "";
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 4px;
+  background: linear-gradient(90deg, #00528c 0%, #00528c 60%, #4fa3d9 100%);
+  z-index: 60;
+  pointer-events: none;
+}
+
+/* Bo nhẹ góc logo hiển thị trên giao diện (không sửa file logo gốc) */
+img.logo,
+img[alt="logo"] {
+  border-radius: 8px;
+}
+
+::selection {
+  background: #bedcf2;
+  color: #003b66;
+}
