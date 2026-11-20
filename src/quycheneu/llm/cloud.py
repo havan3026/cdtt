@@ -14,14 +14,14 @@ from quycheneu.llm.base import ANSWER_SYSTEM, PLAN_SYSTEM, format_sources
 from quycheneu.llm.ollama import LLMUnavailableError
 from quycheneu.types import Chunk
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 
 
 def _resolve_cloud_model(configured: str, default: str) -> str:
-    """Use the provider's free default model if `configured` is empty or still points to an Ollama model."""
+    """Use the provider's free default model if `configured` is empty or still points to an Ollama/retired model."""
     m = (configured or "").strip()
-    if not m or ":" in m or m.lower().startswith("qwen2.5"):
+    if not m or ":" in m or m.lower().startswith(("qwen2.5", "gemini-2.5", "gemini-1.5", "gemini-2.0")):
         return default
     return m
 
