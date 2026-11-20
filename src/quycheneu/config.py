@@ -69,9 +69,17 @@ DEMO_PASSPHRASE = "demo"         # demo data is public regulations, so a fixed p
 @dataclass
 class Settings:
     data_dir: Path = field(default_factory=lambda: Path(_env("DATA_DIR", str(HOME / "data"))).expanduser())
-    # LLM used by System 2. "ollama" (local, default) or "extractive" (no model, offline fallback).
+    # LLM used by System 2: "ollama" (local), "gemini" / "groq" (free cloud API), or "extractive" (offline).
     llm_backend: str = field(default_factory=lambda: _env("LLM", "ollama"))
     llm_model: str = field(default_factory=lambda: _env("LLM_MODEL", "qwen2.5:3b"))
+    llm_api_key: str = field(
+        default_factory=lambda: (
+            os.environ.get("QUYCHENEU_API_KEY")
+            or os.environ.get("GEMINI_API_KEY")
+            or os.environ.get("GROQ_API_KEY")
+            or ""
+        ).strip()
+    )
     ollama_url: str = field(default_factory=lambda: _env("OLLAMA_URL", "http://localhost:11434"))
     # System 1 engine: "rules" (zero-dependency baseline). More engines are pluggable (see decision/).
     s1_engine: str = field(default_factory=lambda: _env("S1_ENGINE", "rules"))

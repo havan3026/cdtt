@@ -14,6 +14,7 @@ _SHORTHAND_RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     for pat, repl in (
         # Multi-word phrases & common unambiguous Vietnamese academic typos first
         (r"học\s+bổn", "học bổng"),
+        (r"đăng\s+kí", "đăng ký"),
         (r"rèn\s+luyên", "rèn luyện"),
         (r"tốt\s+nghiêp", "tốt nghiệp"),
         (r"tích\s+luy", "tích lũy"),

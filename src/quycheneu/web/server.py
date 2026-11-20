@@ -189,11 +189,13 @@ class PortalRuntime:
             os.environ["QUYCHENEU_DATA_DIR"] = str(DEMO_DIR)
             os.environ["QUYCHENEU_PASSPHRASE"] = DEMO_PASSPHRASE
         s = Settings()
-        # Automatically fall back to offline extractive if Ollama is selected but unreachable
+        # Automatically fall back to offline extractive if Ollama is unreachable or Cloud API key is missing
         if s.llm_backend == "ollama":
             ok, _ = ollama_status(s.llm_model, s.ollama_url, timeout=1.5)
             if not ok:
                 s.llm_backend = "extractive"
+        elif s.llm_backend in ("gemini", "groq") and not s.llm_api_key:
+            s.llm_backend = "extractive"
         return s
 
     def _init_app(self) -> None:
@@ -271,14 +273,19 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
             docs = app.db.list_documents()
             pages = app.db.conn.execute("SELECT COUNT(DISTINCT page) FROM chunks").fetchone()[0]
             cfg = Settings()
-            ok_ollama, ollama_msg = ollama_status(cfg.llm_model, cfg.ollama_url, timeout=1.0)
+            active_backend = app.settings.llm_backend
+            active_model = getattr(app.orchestrator.reasoner, "model", cfg.llm_model)
+            if active_backend in ("gemini", "groq"):
+                ok_ollama, ollama_msg = True, f"Cloud Free API ({active_backend}: {active_model})"
+            else:
+                ok_ollama, ollama_msg = ollama_status(cfg.llm_model, cfg.ollama_url, timeout=1.0)
             return {
                 "app_name": "Học vụ NEU Assistant",
                 "total_documents": len(docs),
                 "distinct_pages": pages,
-                "active_backend": app.settings.llm_backend,
+                "active_backend": active_backend,
                 "configured_backend": cfg.llm_backend,
-                "llm_model": cfg.llm_model,
+                "llm_model": active_model,
                 "ollama_ready": ok_ollama,
                 "ollama_message": ollama_msg,
                 "supported_extensions": sorted(SUPPORTED),
@@ -591,7 +598,7 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
     @api.post("/api/admin/settings")
     def admin_update_settings(payload: SettingsUpdateRequest, _: str = Depends(require_admin)) -> dict[str, Any]:
         updates: dict[str, str] = {}
-        if payload.llm_backend in {"ollama", "extractive"}:
+        if payload.llm_backend in {"ollama", "gemini", "groq", "extractive"}:
             updates["QUYCHENEU_LLM"] = payload.llm_backend
         if payload.llm_model is not None and payload.llm_model.strip():
             updates["QUYCHENEU_LLM_MODEL"] = payload.llm_model.strip()

@@ -195,11 +195,17 @@
     try {
       const info = await api("/api/public/info");
       $("topbar-subtitle").textContent = `${info.total_documents} văn bản quy chế & thủ tục · ${info.distinct_pages} trang đã lập chỉ mục`;
-      const isOnline = info.active_backend === "ollama";
+      const isOnline = ["ollama", "gemini", "groq"].includes(info.active_backend);
       $("llm-dot").className = isOnline ? "dot" : "dot offline";
-      $("llm-status-text").textContent = isOnline
-        ? `Mô hình cục bộ Ollama (${info.llm_model}) · ${info.total_documents} văn bản`
-        : `Chế độ trích xuất nhanh Offline · ${info.total_documents} văn bản`;
+      const backendLabel =
+        info.active_backend === "gemini"
+          ? `Google Gemini AI (${info.llm_model})`
+          : info.active_backend === "groq"
+          ? `Groq Cloud AI (${info.llm_model})`
+          : info.active_backend === "ollama"
+          ? `Mô hình cục bộ Ollama (${info.llm_model})`
+          : "Chế độ trích xuất nhanh Offline";
+      $("llm-status-text").textContent = `${backendLabel} · ${info.total_documents} văn bản`;
 
       const list = $("starter-list");
       list.innerHTML = info.starter_questions

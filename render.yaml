@@ -13,3 +13,5 @@ services:
         value: "1"
       - key: QUYCHENEU_ADMIN_PASSWORD
         value: admin123
+      - key: QUYCHENEU_API_KEY
+        sync: false

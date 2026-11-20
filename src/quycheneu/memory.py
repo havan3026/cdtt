@@ -71,6 +71,8 @@ _SUBJECT_ANCHOR = re.compile(
     r"\b(?:sinh viên|học phần|tín chỉ|chứng chỉ|quy chế|quy định|quyết định|học bổng|"
     r"tốt nghiệp|rèn luyện|đào tạo|tuyển sinh|kỳ thi|môn học|chương trình|luận văn|đề án|"
     r"liêm chính|điểm|lớp|ngoại ngữ|thực tập|lecture|seminar|toefl|ielts|acca|ects|"
+    r"chuyển trường|chuyển ngành|bảo lưu|nghỉ học|thôi học|hoãn thi|thi bổ sung|phúc khảo|"
+    r"văn bằng|mật khẩu|học lại|cảnh báo|đình chỉ|thủ tục|hồ sơ|"
     r"cgpa|sgpa|exam|course|semester|certificate|marksheet|transcript|project|skill)\b",
     _I,
 )
