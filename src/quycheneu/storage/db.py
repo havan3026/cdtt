@@ -99,7 +99,7 @@ STOPWORDS = frozenset({
     "those", "can", "could", "should", "would", "please", "tell", "give", "show", "about", "explain",
     "describe",
     "là", "của", "và", "có", "các", "những", "một", "cho", "được", "trong", "khi",
-    "nào", "gì", "thế", "bao", "nhiêu", "không", "tôi", "bạn",
+    "nào", "gì", "thế", "bao", "nhiêu", "không", "tôi", "bạn", "thì",
 })
 
 
@@ -255,6 +255,29 @@ class Database:
         self.conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
         self.conn.commit()
 
+    def update_document_metadata(
+        self,
+        doc_id: int,
+        *,
+        doc_number: str = "",
+        issued_date: str = "",
+        effective_date: str = "",
+        audience: str = "Đại học chính quy",
+        cohort_from: int | None = None,
+        cohort_to: int | None = None,
+        validity_status: str = "active",
+        relation_type: str = "",
+        related_doc: str = "",
+    ) -> None:
+        self.conn.execute(
+            "UPDATE documents SET doc_number = ?, issued_date = ?, effective_date = ?, audience = ?, "
+            "cohort_from = ?, cohort_to = ?, validity_status = ?, relation_type = ?, related_doc = ? "
+            "WHERE id = ?",
+            (doc_number, issued_date, effective_date, audience,
+             cohort_from, cohort_to, validity_status, relation_type, related_doc, doc_id),
+        )
+        self.conn.commit()
+
     # ---- chunks + search -------------------------------------------------------------
     def add_chunks(self, doc_id: int, chunks: list[tuple]) -> None:
         """chunks: (page, text) or (page, text, topic)."""
@@ -269,8 +292,10 @@ class Database:
                topic: str | None = None, session_id: str | None = None,
                cohort: int | None = None) -> list[Chunk]:
         """BM25 full-text search with metadata filters, session isolation, and version/cohort prioritization."""
+        from quycheneu.decision.text import normalize_student_query
         from quycheneu.versioning import detect_cohorts, detect_explicit_doc_or_year
 
+        query = normalize_student_query(query)
         terms = content_tokens(query)
         if not terms:
             return []
@@ -292,15 +317,51 @@ class Database:
         for a, b in zip(words, words[1:]):
             if len(a) > 1 and len(b) > 1 and a not in STOPWORDS and b not in STOPWORDS:
                 parts.append(f'"{a} {b}"')
-        # Synonym expansion between older regulations (K54-K62 use "hạng tốt nghiệp") and newer ones ("xếp loại tốt nghiệp")
+        # Vietnamese academic synonym expansion (bridges informal student phrasing <-> formal regulation wording)
         q_lower = query.lower()
-        if "xếp loại tốt nghiệp" in q_lower or ("xếp loại" in q_lower and "tốt nghiệp" in q_lower):
+        synonym_rules: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+            (("xếp loại tốt nghiệp", "bằng giỏi", "bằng xuất sắc", "bằng khá", "bằng trung bình", "loại bằng"),
+             ('"hạng tốt nghiệp"', '"xếp loại tốt nghiệp"', '"điểm trung bình"', '"xuất sắc"')),
+            (("rèn luyện", "đrl"),
+             ('"phân loại kết quả rèn luyện"', '"kết quả rèn luyện"', '"điểm rèn luyện"', '"loại xuất sắc"')),
+            (("rớt môn", "trượt môn", "nợ môn", "tạch môn", "thi lại"),
+             ('"điểm f"', '"không đạt"', '"học lại"', '"cải thiện điểm"')),
+            (("đuổi học", "bị đuổi", "cảnh cáo học tập", "cảnh báo học vụ"),
+             ('"buộc thôi học"', '"cảnh báo kết quả học tập"', '"cảnh báo học tập"')),
+            (("song bằng", "2 bằng", "hai bằng", "học 2 ngành", "học hai ngành", "chương trình thứ 2"),
+             ('"học cùng lúc hai chương trình"', '"chương trình thứ hai"')),
+            (("nghỉ tạm", "tạm nghỉ", "tạm dừng học", "bảo lưu"),
+             ('"nghỉ học tạm thời"', '"bảo lưu kết quả"')),
+            (("đầu ra tiếng anh", "đầu ra ngoại ngữ", "chứng chỉ tiếng anh"),
+             ('"chuẩn đầu ra ngoại ngữ"', '"chuẩn đầu ra tiếng anh"', '"khung năng lực ngoại ngữ"')),
+            (("đầu ra tin học", "chứng chỉ tin học", "mos", "ic3"),
+             ('"chuẩn đầu ra tin học"', '"tin học đại cương"')),
+            (("phúc khảo", "xem lại điểm", "sai điểm", "nhầm điểm", "khiếu nại điểm"),
+             ('"phúc khảo"', '"thắc mắc về điểm"', '"psc-uis"')),
+            (("thi bù", "vắng thi", "ốm không đi thi", "xin hoãn thi"),
+             ('"hoãn thi"', '"thi bổ sung"', '"kỳ thi phụ"')),
+            (("học bổng", "hbkk", "hbkkht"),
+             ('"học bổng khuyến khích học tập"', '"điều kiện xét cấp học bổng"',
+              '"điểm rèn luyện từ loại khá"', '"15 tín chỉ"')),
+            (("kltn", "khóa luận"),
+             ('"khóa luận tốt nghiệp"', '"thực tập tốt nghiệp"', '"chuyên đề thực tập"')),
+            (("đổi tín chỉ", "chuyển tín chỉ", "bảo lưu điểm"),
+             ('"công nhận kết quả học tập"', '"chuyển đổi tín chỉ"', '"miễn học"')),
+            (("đạo văn", "sao chép", "turnitin"),
+             ('"liêm chính học thuật"', '"mức độ trùng lặp"')),
+            (("liên lạc", "số máy", "tổng đài"),
+             ('"liên hệ"', '"điện thoại"', '"email"')),
+        )
+        if "xếp loại" in q_lower and "tốt nghiệp" in q_lower:
             parts.extend(['"hạng tốt nghiệp"', '"điểm trung bình"', '"xuất sắc"'])
+        for triggers, expansions in synonym_rules:
+            if any(tr in q_lower for tr in triggers):
+                parts.extend(expansions)
         match = " OR ".join(dict.fromkeys(parts))
 
         base_sql = (
             "SELECT c.id, c.doc_id, c.page, c.text, c.topic, d.title, d.course, d.kind, "
-            "d.doc_number, d.validity_status, d.cohort_from, d.cohort_to, d.relation_type, d.related_doc, "
+            "d.doc_number, d.audience, d.validity_status, d.cohort_from, d.cohort_to, d.relation_type, d.related_doc, "
             "d.effective_date, bm25(chunks_fts) AS rank "
             "FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid JOIN documents d ON d.id = c.doc_id "
             "WHERE chunks_fts MATCH ? AND d.active = 1 AND (d.session_id IS NULL OR d.session_id = ?)"
@@ -369,7 +430,45 @@ class Database:
                 return 2
             return 3  # superseded
 
-        ranked = sorted(rows, key=lambda r: (_version_tier(r), float(r["rank"])))
+        def _audience_penalty(r: sqlite3.Row) -> int:
+            """Prefer general Đại học chính quy regulations over specialized program documents
+            (AEP/CLC/POHE, Thạc sĩ/Sau đại học, Văn bằng 2, Giảng viên) unless the query explicitly
+            asks about that specialized audience or document number.
+            """
+            doc_num = (r["doc_number"] or "").lower()
+            title_l = (r["title"] or "").lower()
+            aud_l = (r["audience"] or "").lower()
+
+            if explicit_doc and (explicit_doc in doc_num or explicit_doc in title_l):
+                return 0
+
+            # 1. AEP / Tiên tiến / Chất lượng cao / POHE
+            if any(k in aud_l or k in title_l for k in ("aep", "tiên tiến", "pohe", "clc")):
+                if any(k in q_lower for k in ("aep", "tiên tiến", "chất lượng cao", "clc", "pohe", "phân tích kinh doanh")):
+                    return 0
+                return 1
+
+            # 2. Sau đại học / Thạc sĩ
+            if any(k in aud_l or k in title_l for k in ("thạc sĩ", "sau đại học", "luận văn", "lvths")):
+                if any(k in q_lower for k in ("thạc sĩ", "cao học", "sau đại học", "luận văn", "đề án tốt nghiệp", "đề án thạc sĩ")):
+                    return 0
+                return 1
+
+            # 3. Văn bằng 2
+            if "văn bằng 2" in aud_l or "vb2" in title_l:
+                if any(k in q_lower for k in ("văn bằng 2", "bằng thứ hai", "bằng thứ 2", "vb2")):
+                    return 0
+                return 1
+
+            # 4. Giảng viên / Đơn vị đào tạo (biên soạn giáo trình / mở ngành)
+            if "giảng viên & đơn vị" in aud_l or "mở ngành" in aud_l:
+                if any(k in q_lower for k in ("giáo trình", "biên soạn", "mở ngành", "thẩm định", "tài liệu giảng dạy", "giảng viên")):
+                    return 0
+                return 1
+
+            return 0
+
+        ranked = sorted(rows, key=lambda r: (_version_tier(r), _audience_penalty(r), float(r["rank"])))
         picked = ranked[:k]
 
         # Co-retrieve amending document if an 'amended' document (e.g. QĐ 2081 -> QĐ 554) was picked
@@ -419,8 +518,21 @@ class Database:
             for r in picked
         ]
 
-    def detect_cohort_conflict(self, query: str) -> list[str]:
-        """Return distinct cohort-specific versions matching `query` when the query has multiple cohort regulations."""
+    def detect_cohort_conflict(self, query: str, citations: list[str] | None = None) -> list[str]:
+        """Return distinct cohort-specific versions matching `query` when the answer cites a cohort-versioned regulation."""
+        if citations is not None:
+            if not citations:
+                return []
+            cited_titles = {c.rsplit(" p.", 1)[0].strip() for c in citations}
+            cohort_titles = {
+                r["title"]
+                for r in self.conn.execute(
+                    "SELECT title FROM documents WHERE active = 1 AND cohort_from IS NOT NULL "
+                    "AND relation_type IN ('replaces', 'replaced_by')"
+                ).fetchall()
+            }
+            if not (cited_titles & cohort_titles):
+                return []
         terms = content_tokens(query)
         if not terms:
             return []
@@ -430,6 +542,7 @@ class Database:
             "FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid JOIN documents d ON d.id = c.doc_id "
             "WHERE chunks_fts MATCH ? AND d.active = 1 AND d.cohort_from IS NOT NULL "
             "AND d.validity_status IN ('active', 'cohort_bound') "
+            "AND d.relation_type IN ('replaces', 'replaced_by') "
             "ORDER BY bm25(chunks_fts) LIMIT 12",
             (match,),
         ).fetchall()

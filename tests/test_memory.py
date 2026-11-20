@@ -142,6 +142,26 @@ def test_eval_stateless_by_default(tmp_path: Path):
     app.db.close()
 
 
+def test_complete_short_question_not_polluted_by_memory():
+    """Short self-contained questions with an explicit subject + question word must NOT get junk from prior turns."""
+    mem = ConversationMemory(max_turns=5)
+    q1 = "làm gì mới được học bổng"
+    mem.record(q1, q1, Answer(text="Điều kiện xét học bổng [1].", intent="explain", path="S2"))
+
+    q2 = "bao nhiêu điểm thì được học bổng"
+    r2 = mem.resolve(q2)
+    assert not r2.is_followup, f"Expected standalone question, got follow-up: {r2.resolved!r}"
+    assert r2.resolved == q2
+    assert "(làm" not in r2.resolved
+
+    # Genuine follow-up right after MUST still anchor cleanly without junk words like 'làm mới'
+    mem.record(q2, r2.resolved, Answer(text="Gồm 3 mức Khá, Giỏi, Xuất sắc [1].", intent="fact_lookup", path="S1"))
+    r3 = mem.resolve("thế còn loại Giỏi thì sao?")
+    assert r3.is_followup
+    assert "học bổng" in r3.resolved.lower()
+    assert "làm mới" not in r3.resolved.lower()
+
+
 if __name__ == "__main__":
     import tempfile
 
@@ -149,8 +169,9 @@ if __name__ == "__main__":
     test_four_question_sudden_topic_switch()
     test_chained_slot_substitution()
     test_anaphora_and_entity_carryover()
+    test_complete_short_question_not_polluted_by_memory()
     with tempfile.TemporaryDirectory() as tmp:
         test_blocked_and_idk_not_recorded_and_no_winerror32(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         test_eval_stateless_by_default(Path(tmp))
-    print("All 6 memory test suites passed!")
+    print("All 7 memory test suites passed!")

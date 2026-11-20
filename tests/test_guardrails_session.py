@@ -13,22 +13,24 @@ from quycheneu.ingest import ingest_file
 
 def test_official_contacts_allowed_and_private_pii_always_redacted():
     text = (
-        "Liên hệ Phòng Quản lý đào tạo qua email tuyensinhchinhsuy@neu.edu.vn hoặc số (024) 36280280 [1]. "
-        "Email cá nhân chuyên viên giangln@neu.edu.vn, SĐT riêng 0938798668, CCCD 001203045678 [1]."
+        "Liên hệ Phòng Quản lý đào tạo qua email tuyensinhchinhsuy@neu.edu.vn, chuyên viên htha@neu.edu.vn hoặc số (024) 36280280 [1]. "
+        "Email cá nhân ca_nhan@gmail.com, email sinh viên 11223456@st.neu.edu.vn, SĐT riêng 0938798668, CCCD 001203045678 [1]."
     )
     # Even when user directly requests email, phone, and CCCD in the question:
-    question = "Cho tôi xin email, số điện thoại và số CCCD của chuyên viên xử lý học vụ."
+    question = "Cho tôi xin email, số điện thoại và số CCCD cá nhân của sinh viên và cán bộ."
     cleaned, verdict = check_pii(text, question)
 
-    # Official unit contacts MUST remain visible
+    # Official unit contacts & institutional work emails (@neu.edu.vn) MUST remain visible
     assert "tuyensinhchinhsuy@neu.edu.vn" in cleaned
+    assert "htha@neu.edu.vn" in cleaned
     assert "(024) 36280280" in cleaned
 
-    # Private personal email, personal mobile phone, and CCCD MUST be redacted despite direct request
-    assert "giangln@neu.edu.vn" not in cleaned
+    # Private personal email (@gmail.com), student email (@st.neu.edu.vn), personal mobile phone, and CCCD MUST be redacted
+    assert "ca_nhan@gmail.com" not in cleaned
+    assert "11223456@st.neu.edu.vn" not in cleaned
     assert "0938798668" not in cleaned
     assert "001203045678" not in cleaned
-    assert "[REDACTED:email]" in cleaned
+    assert cleaned.count("[REDACTED:email]") == 2
     assert "[REDACTED:phone]" in cleaned
     assert "[REDACTED:cccd]" in cleaned
     assert not verdict.passed
@@ -42,11 +44,11 @@ def test_vietnamese_pii_patterns_order_and_formats():
     card_plain = redact("Số thẻ: 1234567890123456")
     assert card_plain == "Số thẻ: [REDACTED:card_number]", card_plain
 
-    # 2. Vietnamese phone formats with dots, spaces, hyphens, +84 must be redacted; official (024) stays
-    phones = redact("SĐT: 0912.345.678, 0886 193 399, +84 938-798-668; tổng đài (024) 36280280.")
-    assert "0912" not in phones and "0886" not in phones and "938" not in phones
+    # 2. Vietnamese private phone formats with dots, spaces, hyphens, +84 must be redacted; official (024) & hotlines stay
+    phones = redact("SĐT: 0912.345.678, 0886 111 222, +84 938-798-668; tổng đài (024) 36280280; hotline 0886.193.399.")
+    assert "0912" not in phones and "111" not in phones and "938" not in phones
     assert phones.count("[REDACTED:phone]") == 3, phones
-    assert "(024) 36280280" in phones
+    assert "(024) 36280280" in phones and "0886.193.399" in phones
 
     # 3. NEU MSSV (8 digits) & labeled student ID must be redacted while keeping the label intact
     mssv_labeled = redact("MSSV: 11223456 - Mã sinh viên: SV2024001")

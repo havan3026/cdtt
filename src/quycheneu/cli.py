@@ -91,6 +91,117 @@ def _app(args: argparse.Namespace):
 
 
 # ---- commands ------------------------------------------------------------------------------
+def _start_public_tunnel(port: int) -> subprocess.Popen | None:
+    """Start a free public HTTPS tunnel (prefers cloudflared, falls back to built-in SSH localhost.run)."""
+    import re
+    import shutil
+    import threading
+
+    url_re = re.compile(r"(https://[a-zA-Z0-9.-]+\.(?:trycloudflare\.com|lhr\.life|serveo\.net))")
+    cf = shutil.which("cloudflared")
+    if cf:
+        cmd = [cf, "tunnel", "--url", f"http://127.0.0.1:{port}"]
+        provider = "Cloudflare Quick Tunnel"
+    else:
+        ssh = shutil.which("ssh")
+        if not ssh:
+            print("⚠️  Không tìm thấy `cloudflared` hoặc `ssh` để tạo link HTTPS công khai.")
+            return None
+        null_dev = "NUL" if os.name == "nt" else "/dev/null"
+        cmd = [
+            ssh, "-T",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", f"UserKnownHostsFile={null_dev}",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ExitOnForwardFailure=yes",
+            "-R", f"80:127.0.0.1:{port}",
+            "nokey@localhost.run",
+        ]
+        provider = "localhost.run (SSH HTTPS Tunnel)"
+
+    print(f"🌐 Đang khởi tạo đường link HTTPS công khai qua {provider} ...")
+    sys.stdout.flush()
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+
+    def _watch() -> None:
+        announced = False
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            m = url_re.search(line)
+            if m and not announced:
+                announced = True
+                pub_url = m.group(1)
+                print(
+                    "\n"
+                    "╔══════════════════════════════════════════════════════════════════╗\n"
+                    f"║  🔗 LINK HTTPS CÔNG KHAI GỬI CHO BẠN BÈ TEST:                    ║\n"
+                    f"║     {pub_url:<59} ║\n"
+                    "║  (Link hoạt động miễn là cửa sổ terminal này còn mở)             ║\n"
+                    "╚══════════════════════════════════════════════════════════════════╝\n"
+                )
+                sys.stdout.flush()
+
+    threading.Thread(target=_watch, daemon=True).start()
+    return proc
+
+
+def cmd_web(args: argparse.Namespace) -> int:
+    if importlib.util.find_spec("fastapi") is None or importlib.util.find_spec("uvicorn") is None:
+        print("FastAPI/Uvicorn is not installed. Run:  pip install -e \".[ui]\"")
+        return 1
+    use_demo = bool(args.demo)
+    if not use_demo:
+        from quycheneu.app import build_app
+
+        app = build_app()
+        empty = not app.db.list_documents()
+        app.db.close()
+        if empty:
+            use_demo = True
+        else:
+            _ask_passphrase()
+    if use_demo:
+        _use_demo()
+    _choose_llm()
+
+    import threading
+    import webbrowser
+    import uvicorn
+
+    from quycheneu.web import create_app
+
+    fastapi_app = create_app(demo=use_demo)
+    url = f"http://{args.host}:{args.port}"
+    print(f"\n✨ Cổng Web Học vụ NEU (Sinh viên + Admin) đang chạy tại {url}")
+    print(f"   • Sinh viên: Hỏi đáp & Hướng dẫn sử dụng (mặc định)")
+    print(f"   • Quản trị viên (Admin): Nhấn nút '🔐 Quản trị viên' góc trên phải (mật khẩu: {Settings().admin_password})")
+    print("   Nhấn Ctrl+C để dừng.\n")
+    sys.stdout.flush()
+    tunnel_proc = _start_public_tunnel(args.port) if getattr(args, "share", False) else None
+    if not args.no_browser:
+        threading.Timer(1.2, lambda: webbrowser.open(url)).start()
+    try:
+        uvicorn.run(fastapi_app, host=args.host, port=args.port, log_level="warning")
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if tunnel_proc is not None:
+            try:
+                tunnel_proc.terminate()
+            except Exception:
+                pass
+    return 0
+
+
 def cmd_ui(args: argparse.Namespace) -> int:
     if importlib.util.find_spec("chainlit") is None:
         print("The chat UI isn't installed. Run:  pip install -e \".[ui]\"")
@@ -112,7 +223,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
     cmd = [sys.executable, "-m", "chainlit", "run", str(UI_DIR / "chainlit_app.py"), "--port", str(args.port)]
     if args.no_browser:
         cmd.append("--headless")
-    where = "bộ 42 văn bản Quy chế Học vụ NEU (--demo)" if args.demo else f"dữ liệu tại {Settings().data_dir}"
+    where = "bộ dữ liệu Quy chế Học vụ NEU (--demo)" if args.demo else f"dữ liệu tại {Settings().data_dir}"
     print(f"\n✨ Học vụ NEU đang khởi động với {where}.\n   Mở http://localhost:{args.port} "
           "nếu trình duyệt không tự mở. Nhấn Ctrl+C để dừng.\n")
     sys.stdout.flush()
@@ -318,8 +429,20 @@ def cmd_demo(args: argparse.Namespace) -> int:
     if args.reset and DEMO_DIR.exists():
         import shutil
 
-        shutil.rmtree(DEMO_DIR)
-        print(f"Removed the old demo library at {DEMO_DIR}.")
+        try:
+            shutil.rmtree(DEMO_DIR)
+            print(f"Removed the old demo library at {DEMO_DIR}.")
+        except PermissionError:
+            # Windows holds a file lock if Chainlit UI is open: clear tables in-place safely.
+            from quycheneu.app import build_app
+
+            app = build_app(Settings(data_dir=DEMO_DIR, passphrase=DEMO_PASSPHRASE))
+            app.db.conn.execute("DELETE FROM documents")
+            app.db.conn.execute("DELETE FROM memory_turns")
+            app.db.conn.execute("DELETE FROM traces")
+            app.db.conn.commit()
+            app.db.close()
+            print(f"Cleared the old demo library tables in-place at {DEMO_DIR}.")
     _use_demo()
     print('\nDữ liệu mẫu Học vụ NEU đã sẵn sàng. Tiếp theo:\n'
           '  quycheneu ui --demo\n'
@@ -407,7 +530,14 @@ def build_parser() -> argparse.ArgumentParser:
     demo_flag = argparse.ArgumentParser(add_help=False)
     demo_flag.add_argument("--demo", action="store_true", help="dùng bộ dữ liệu mẫu 42 văn bản Quy chế Học vụ NEU")
 
-    p = sub.add_parser("ui", parents=[demo_flag], help="mở giao diện web chat Học vụ NEU trên trình duyệt")
+    p = sub.add_parser("web", parents=[demo_flag], help="mở Cổng Web Học vụ NEU đầy đủ (Sinh viên + Admin Dashboard)")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--no-browser", action="store_true", help="không tự động mở cửa sổ trình duyệt")
+    p.add_argument("--share", action="store_true", help="tạo link HTTPS công khai gửi cho bạn bè test (Cloudflare / localhost.run)")
+    p.set_defaults(func=cmd_web)
+
+    p = sub.add_parser("ui", parents=[demo_flag], help="mở giao diện web chat Chainlit Học vụ NEU trên trình duyệt")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--no-browser", action="store_true", help="không tự động mở cửa sổ trình duyệt")
     p.set_defaults(func=cmd_ui)

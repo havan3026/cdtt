@@ -13,8 +13,9 @@ _NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
 _YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
 
 _EXCLUSIVE_GROUPS: tuple[tuple[str, ...], ...] = (
-    ("xuất sắc", "giỏi", "khá", "trung bình khá", "trung bình", "yếu", "kém"),
+    ("xuất sắc", "tốt", "giỏi", "khá", "trung bình khá", "trung bình", "yếu", "kém"),
     ("năm thứ nhất", "năm thứ hai", "năm thứ ba", "năm thứ tư", "năm thứ năm"),
+    ("rèn luyện", "tốt nghiệp", "học bổng"),
 )
 
 
@@ -66,6 +67,11 @@ def _group_values(text: str, group: tuple[str, ...]) -> set[str]:
             # Ignore "điểm trung bình" (GPA) when checking graduation rank conflict
             cleaned = re.sub(r"điểm\s+trung\s+bình(?:\s+(?:chung|tích lũy))?", " ", lower)
             if re.search(r"(?<!\w)trung bình(?!\w)", cleaned):
+                found.add(val)
+        elif val == "tốt":
+            # Ignore "tốt nghiệp" (graduation) when checking rank "tốt" (e.g. ĐRL loại Tốt)
+            cleaned = re.sub(r"tốt\s+nghiệp", " ", lower)
+            if re.search(r"(?<!\w)tốt(?!\w)", cleaned):
                 found.add(val)
         elif re.search(rf"(?<!\w){re.escape(val)}(?!\w)", lower):
             found.add(val)

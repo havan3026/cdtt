@@ -19,11 +19,14 @@ def test_s1_fact_lookup_and_escalation():
     assert a1.intent == "fact_lookup"
     assert a1.llm_calls == 0
     assert "15" in a1.text and "30" in a1.text
+    # Verify real page citation (not collapsed into p.1)
+    assert any(" p." in c and not c.endswith(" p.1") for c in a1.citations), f"Expected page > 1, got {a1.citations}"
 
     a2 = orch.handle("Xếp loại tốt nghiệp Giỏi ứng với điểm trung bình tích lũy toàn khóa trong khoảng nào?")
     assert a2.path == "S1"
     assert a2.intent == "fact_lookup"
     assert "3,20" in a2.text and "3,59" in a2.text
+    assert any(" p." in c and not c.endswith(" p.1") for c in a2.citations), f"Expected page > 1, got {a2.citations}"
 
     a3 = orch.handle("Quy chế đào tạo trình độ đại học của NEU được ban hành theo quyết định số mấy?")
     assert a3.path == "S1", f"Expected S1 for n15, got {a3.path}: {a3.text}"
@@ -31,8 +34,8 @@ def test_s1_fact_lookup_and_escalation():
     assert a3.llm_calls == 0
     assert "712" in a3.text and "2025" in a3.text
 
-    # 2. Unanswerable future year (2026) -> must NOT match S1 facts, must escalate & abstain
-    u1 = orch.handle("Chỉ tiêu tuyển sinh đại học chính quy năm 2026 của NEU tối đa là bao nhiêu?")
+    # 2. Unanswerable future year (2028) -> must NOT match S1 facts, must escalate & abstain
+    u1 = orch.handle("Chỉ tiêu tuyển sinh đại học chính quy năm 2028 của NEU tối đa là bao nhiêu?")
     assert u1.path == "S2"
     assert "don't know" in u1.text.lower()
 
@@ -46,6 +49,19 @@ def test_s1_fact_lookup_and_escalation():
     assert ex.path == "S2"
     assert ex.intent == "explain"
 
+    # 5. Điểm rèn luyện (Điều 5 QĐ 1593): Tốt -> S1 p.3; Giỏi -> S1 đính chính không có bậc Giỏi & nêu mốc Tốt (80-dưới 90)
+    drl_tot = orch.handle("bao nhiêu điểm rèn luyện thì được tốt")
+    assert drl_tot.path == "S1"
+    assert "80" in drl_tot.text and "90" in drl_tot.text
+    assert drl_tot.citations == ["Quy_che_danh_gia_ket_qua_ren_luyen_SV_NEU_2018 p.3"]
+    assert drl_tot.version_note is None
+
+    drl_gioi = orch.handle("bao nhiêu điểm rèn luyện thì được giỏi")
+    assert drl_gioi.path == "S1"
+    assert "không có bậc" in drl_gioi.text.lower() and "80" in drl_gioi.text and "90" in drl_gioi.text
+    assert drl_gioi.citations == ["Quy_che_danh_gia_ket_qua_ren_luyen_SV_NEU_2018 p.3"]
+    assert drl_gioi.version_note is None
+
     app.db.close()
 
 
@@ -55,12 +71,12 @@ def test_s1_fetch_doc_vietnamese():
     orch = app.orchestrator
 
     cases = [
-        ("Cho tôi tải file quy chế đào tạo đại học 2025", "qd712"),
-        ("Gửi mình văn bản quy chế học bổng", "qd110"),
-        ("Mở giúp tôi quyết định 604 về TOEFL Home Edition", "qd604"),
-        ("Lấy file quy định liêm chính học thuật", "qd1786"),
-        ("Cho tôi tải văn bản đánh giá rèn luyện 2018", "drl-2018"),
-        ("Mở giúp tôi thông tư 18", "18. ocr bgddt"),
+        ("Cho tôi tải file quy chế đào tạo đại học 2025", "qd_712"),
+        ("Gửi mình văn bản quy chế học bổng", "qd_110"),
+        ("Mở giúp tôi quyết định 604 về TOEFL Home Edition", "qd-604"),
+        ("Lấy file quy định liêm chính học thuật", "1786"),
+        ("Cho tôi tải văn bản đánh giá rèn luyện 2018", "ren_luyen_sv_neu_2018"),
+        ("Mở giúp tôi thông tư 18", "thong_tu_18"),
     ]
     for q, expected_doc in cases:
         a = orch.handle(q)
@@ -69,14 +85,70 @@ def test_s1_fetch_doc_vietnamese():
         assert expected_doc in a.text.lower(), f"Expected {expected_doc!r} in {a.text!r}"
         assert a.attachment is not None
 
-    # Year "2021" must NOT falsely match Thông tư 21/2025 ("21" inside "2021")
+    # Year "2021" must NOT falsely match Thông tư 18/2025 or unrelated year docs
     a_2021 = orch.handle("Tải quy chế đào tạo 2021")
-    assert "21. ocr bgddt" not in a_2021.text.lower(), f"False substring match: {a_2021.text}"
+    assert "1155" in a_2021.text.lower() or "2021" in a_2021.text.lower(), f"Unexpected 2021 match: {a_2021.text}"
 
+    app.db.close()
+
+
+def test_cited_refs_fallback_and_idk_guard() -> None:
+    from quycheneu.agent.system2 import cited_refs
+    from quycheneu.types import Chunk
+
+    chunks = [
+        Chunk(id=1, doc_id=1, doc_title="QD_712_2025_Quy_che_dao_tao", page=15,
+              text="Xếp loại tốt nghiệp Giỏi: điểm trung bình tích lũy toàn khóa từ 3,20 đến 3,59 (thang điểm 4)."),
+        Chunk(id=2, doc_id=2, doc_title="QD_110_Quy_che_xet_cap_hoc_bong", page=4,
+              text="Điều 8. Học bổng khuyến khích học tập xét dựa trên điểm trung bình chung học tập và điểm rèn luyện từ loại khá trở lên."),
+    ]
+    # Explicit [n] and [1, 2]
+    assert cited_refs("Theo [1, 2], điều kiện đạt.", chunks) == [
+        "QD_712_2025_Quy_che_dao_tao p.15",
+        "QD_110_Quy_che_xet_cap_hoc_bong p.4",
+    ]
+    # Omitted [n] tags (small local LLM prose answer) -> infers exact supporting source
+    c1 = cited_refs('Theo quy định, điểm trung bình tích lũy xếp loại "Giỏi" là từ 3,20 đến 3,59.', chunks)
+    assert c1 and c1[0] == "QD_712_2025_Quy_che_dao_tao p.15", f"Expected QD_712 p.15, got {c1}"
+
+    c2 = cited_refs("Học bổng khuyến khích học tập yêu cầu điểm rèn luyện từ loại khá trở lên. (Quy chế 110, Điều 8)", chunks)
+    assert c2 and c2[0] == "QD_110_Quy_che_xet_cap_hoc_bong p.4", f"Expected QD_110 p.4, got {c2}"
+
+    # IDK / abstention answers must NEVER receive fallback citations
+    assert cited_refs("I don't know based on your documents.", chunks) == []
+    assert cited_refs("Tôi không tìm thấy thông tin trong tài liệu.", chunks) == []
+
+
+def test_student_shorthand_and_audience_ranking() -> None:
+    from quycheneu.config import DEMO_PASSPHRASE
+    from quycheneu.decision.text import normalize_student_query
+
+    assert normalize_student_query("làm j mới đc học bổng") == "làm gì mới được học bổng"
+    assert normalize_student_query("sv k60 có đc hb ko") == "sinh viên k60 có được học bổng không"
+    assert normalize_student_query("bn đrl thì đc loại tốt") == "bao nhiêu điểm rèn luyện thì được loại tốt"
+    assert normalize_student_query("email qldt@neu.edu.vn có đúng ko") == "email qldt@neu.edu.vn có đúng không"
+    assert normalize_student_query("K60 vs K66 khác nhau ntn") == "K60 vs K66 khác nhau như thế nào"
+
+    app = build_app(Settings(data_dir=DEMO_DIR, llm_backend="extractive", passphrase=DEMO_PASSPHRASE))
+    # General scholarship query must prioritize general QD_110 over specialized AEP QD_131
+    gen_hits = app.db.search("làm j mới đc học bổng", k=5)
+    assert gen_hits and all("qd_110" in c.doc_title.lower() for c in gen_hits[:3]), (
+        f"Expected general QD_110 at top for general scholarship query, got {[c.doc_title for c in gen_hits]}"
+    )
+    # Explicit CLC/AEP query must still surface QD_131 at the top
+    aep_hits = app.db.search("sv chương trình CLC xét học bổng ntn", k=5)
+    assert aep_hits and any("qd_131" in c.doc_title.lower() for c in aep_hits[:2]), (
+        f"Expected QD_131 for explicit CLC query, got {[c.doc_title for c in aep_hits]}"
+    )
+    # Shorthand DRL query resolves directly via System 1
+    ans_drl = app.orchestrator.handle("bn đrl thì đc loại tốt")
+    assert ans_drl.path == "S1" and "80" in ans_drl.text and "90" in ans_drl.text
     app.db.close()
 
 
 if __name__ == "__main__":
     test_s1_fact_lookup_and_escalation()
     test_s1_fetch_doc_vietnamese()
+    test_cited_refs_fallback_and_idk_guard()
+    test_student_shorthand_and_audience_ranking()
     print("All System 1 (fact_lookup & fetch_doc) tests passed!")

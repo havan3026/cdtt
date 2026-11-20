@@ -15,15 +15,15 @@ def test_version_metadata_populated():
     db = Database(DEMO_DIR / "quycheneu.db")
     docs = {d["title"]: d for d in db.list_documents()}
 
-    qd712 = docs["qd712_quy_che_dao_tao_dai_hoc_2025"]
+    qd712 = docs["QD_712_2025_Quy_che_dao_tao_DHKTQD_Phan_1_Trang_1_33"]
     assert qd712["doc_number"] == "712/QĐ-ĐHKTQD"
     assert qd712["effective_date"] == "2025-06-03"
     assert qd712["cohort_from"] == 63
     assert qd712["validity_status"] == "active"
     assert "368/QĐ-ĐHKTQD" in qd712["related_doc"]
 
-    # Verify ALL 42 documents have complete verified version metadata
-    assert len(docs) == 42
+    # Verify ALL 76 documents have complete verified version metadata
+    assert len(docs) == 76
     for title, d in docs.items():
         assert d["doc_number"], f"Missing doc_number for {title}"
         assert d["issued_date"], f"Missing issued_date for {title}"
@@ -31,11 +31,15 @@ def test_version_metadata_populated():
         assert d["audience"], f"Missing audience for {title}"
         assert d["validity_status"] in ("active", "cohort_bound", "amended", "superseded")
 
-    # Verify newly discovered amendment link: QĐ 830 (thi KTHP) amended by QĐ 1326
-    qd830 = docs["qd_quy_dinh_thi_ket_thuc_hoc_phan"]
-    assert qd830["doc_number"] == "830/QĐ-ĐHKTQD"
-    assert qd830["validity_status"] == "amended"
-    assert qd830["related_doc"] == "1326/QĐ-ĐHKTQD"
+    # Verify multi-page indexing fixed (not all chunks on page 1)
+    distinct_pages = db.conn.execute("SELECT COUNT(DISTINCT page) FROM chunks").fetchone()[0]
+    assert distinct_pages >= 20, f"Expected multi-page chunks, got only {distinct_pages} distinct page(s)"
+
+    # Verify amendment link: QĐ thi KTHP amended by QĐ 1326
+    qd_thi = docs["Quy_dinh_to_chuc_thi_ket_thuc_hoc_phan_NEU"]
+    assert qd_thi["doc_number"] == "320/QĐ-ĐHKTQD"
+    assert qd_thi["validity_status"] == "amended"
+    assert qd_thi["related_doc"] == "1326/QĐ-ĐHKTQD"
 
     # Verify official_contacts.json loads 9 managed units
     from quycheneu.guardrails.pii import load_official_contacts
@@ -44,17 +48,17 @@ def test_version_metadata_populated():
     assert len(contacts) >= 9
     assert any("khaothi@neu.edu.vn" in c.emails for c in contacts)
 
-    qd1212 = docs["1212. OCR quyche-daotao-daihoc K54-60"]
+    qd1212 = docs["QD_1212_QD_DHKTQD_Quy_dinh_dao_tao_tin_chi_2012"]
     assert qd1212["doc_number"] == "1212/QĐ-ĐHKTQD"
     assert qd1212["cohort_from"] == 54 and qd1212["cohort_to"] == 60
     assert qd1212["validity_status"] == "cohort_bound"
 
-    qd389 = docs["389. OCR quyche-daotao-daihoc K61-62"]
+    qd389 = docs["389-Quyche-Daotao-Daihoc-K61-62"]
     assert qd389["doc_number"] == "389/QĐ-ĐHKTQD"
     assert qd389["cohort_from"] == 61 and qd389["cohort_to"] == 62
     assert qd389["validity_status"] == "cohort_bound"
 
-    qd2081 = docs["QĐ_2081 Ban hành quy định Công nhận kết quả học tập và chuyển đổi tín chỉ"]
+    qd2081 = docs["QD_2081_Cong_nhan_ket_qua_hoc_tap_va_chuyen_doi_tin_chi"]
     assert qd2081["validity_status"] == "amended"
     assert qd2081["related_doc"] == "554/QĐ-ĐHKTQD"
     db.close()
@@ -74,10 +78,10 @@ def test_k60_vs_k66_different_regulations():
     assert hits_k61
     assert any("389" in h.doc_title for h in hits_k61[:2])
 
-    # K66 query -> must prioritize qd712 (2025 active) and exclude 1212/389/368
+    # K66 query -> must prioritize QD_712 (2025 active) and exclude 1212/389/368
     hits_k66 = db.search("Xếp loại tốt nghiệp điểm trung bình tích lũy", k=3, cohort=66)
     assert hits_k66
-    assert any("qd712" in h.doc_title for h in hits_k66[:2])
+    assert any("QD_712" in h.doc_title for h in hits_k66[:2])
     assert not any("1212" in h.doc_title or "389" in h.doc_title for h in hits_k66)
     db.close()
 
@@ -93,7 +97,7 @@ def test_clarification_prompt_and_cohort_followup():
     q1 = "Xếp loại tốt nghiệp được xác định căn cứ vào điểm trung bình tích lũy toàn khóa như thế nào?"
     a1 = app.orchestrator.handle(q1, session_id="ver_sess")
     # Default answer uses active QĐ 712 (2025) AND includes clarification prompt (`version_note`)
-    assert any("qd712" in c for c in a1.citations)
+    assert any("QD_712" in c for c in a1.citations)
     assert a1.version_note is not None
     assert "1212/QĐ-ĐHKTQD" in a1.version_note and "389/QĐ-ĐHKTQD" in a1.version_note
 

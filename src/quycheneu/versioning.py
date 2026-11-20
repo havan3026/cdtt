@@ -1,6 +1,6 @@
 """Quản lý phiên bản, thời hạn hiệu lực, khóa áp dụng và quan hệ sửa đổi/thay thế của văn bản quy chế.
 
-Đáp ứng 7 tiêu chí quản lý văn bản quy chế cho toàn bộ 42/42 văn bản trong kho dữ liệu NEU:
+Đáp ứng 7 tiêu chí quản lý văn bản quy chế cho toàn bộ kho văn bản Học vụ NEU:
 1. Số, ký hiệu và tên văn bản (`doc_number`, `title`)
 2. Ngày ban hành (`issued_date`)
 3. Ngày có hiệu lực (`effective_date`)
@@ -12,10 +12,13 @@
 
 from __future__ import annotations
 
+import json
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
 
 _I = re.IGNORECASE
+_OVERRIDES_FILE = Path(__file__).resolve().parents[2] / "evals" / "data" / "version_overrides.json"
 
 VALIDITY_LABELS = {
     "active": "Đang có hiệu lực hiện hành",
@@ -51,94 +54,121 @@ class VersionMetadata:
         return f"Đến K{self.cohort_to}"
 
 
-# Danh mục siêu dữ liệu phiên bản xác minh trực tiếp từ nguyên văn toàn bộ 42 văn bản quy chế NEU & Bộ GD&ĐT
+# Danh mục siêu dữ liệu phiên bản xác minh trực tiếp từ nguyên văn bộ văn bản Học vụ NEU & Bộ GD&ĐT
+_META_1212 = VersionMetadata(
+    doc_number="1212/QĐ-ĐHKTQD",
+    issued_date="2012-12-12",
+    effective_date="2012-12-12",
+    audience="Đại học chính quy",
+    cohort_from=54,
+    cohort_to=60,
+    validity_status="cohort_bound",
+    relation_type="replaced_by",
+    related_doc="389/QĐ-ĐHKTQD (từ K61), 712/QĐ-ĐHKTQD (hiện hành)",
+    note=(
+        "Quy chế đào tạo áp dụng cho sinh viên khóa K54–K60 (bao gồm K60). "
+        "Xếp loại tốt nghiệp (hạng tốt nghiệp) theo điểm trung bình tích lũy thang điểm 4 chia làm 5 hạng: "
+        "Xuất sắc (từ 3,60 đến 4,00), Giỏi (từ 3,20 đến 3,59), Khá (từ 2,50 đến 3,19), "
+        "Trung bình khá (từ 2,25 đến 2,49) và Trung bình (từ 2,00 đến 2,24)."
+    ),
+)
+
+_META_389 = VersionMetadata(
+    doc_number="389/QĐ-ĐHKTQD",
+    issued_date="2019-03-08",
+    effective_date="2019-03-08",
+    audience="Đại học chính quy",
+    cohort_from=61,
+    cohort_to=62,
+    validity_status="cohort_bound",
+    relation_type="replaced_by",
+    related_doc="1155/QĐ-ĐHKTQD (từ K63), 712/QĐ-ĐHKTQD (hiện hành)",
+    note=(
+        "Quy chế đào tạo áp dụng cho sinh viên khóa K61–K62 (bao gồm K61, K62). "
+        "Xếp loại tốt nghiệp (hạng tốt nghiệp) theo điểm trung bình tích lũy thang điểm 4 chia làm 5 hạng: "
+        "Xuất sắc (từ 3,60 đến 4,00), Giỏi (từ 3,20 đến 3,59), Khá (từ 2,50 đến 3,19), "
+        "Trung bình khá (từ 2,25 đến 2,49) và Trung bình (từ 2,00 đến 2,24)."
+    ),
+)
+
+_META_1155 = VersionMetadata(
+    doc_number="1155/QĐ-ĐHKTQD",
+    issued_date="2021-06-28",
+    effective_date="2021-06-28",
+    audience="Đại học chính quy",
+    cohort_from=63,
+    cohort_to=65,
+    validity_status="superseded",
+    relation_type="replaced_by",
+    related_doc="368/QĐ-ĐHKTQD (2024), 712/QĐ-ĐHKTQD (2025)",
+)
+
+_META_368 = VersionMetadata(
+    doc_number="368/QĐ-ĐHKTQD",
+    issued_date="2024-04-12",
+    effective_date="2024-04-12",
+    audience="Đại học chính quy",
+    cohort_from=63,
+    cohort_to=66,
+    validity_status="superseded",
+    relation_type="replaced_by",
+    related_doc="712/QĐ-ĐHKTQD",
+)
+
+_META_712 = VersionMetadata(
+    doc_number="712/QĐ-ĐHKTQD",
+    issued_date="2025-06-03",
+    effective_date="2025-06-03",
+    audience="Đại học chính quy",
+    cohort_from=63,
+    cohort_to=99,
+    validity_status="active",
+    relation_type="replaces",
+    related_doc="368/QĐ-ĐHKTQD, 1155/QĐ-ĐHKTQD",
+    note=(
+        "Quy chế đào tạo hiện hành (2025) áp dụng cho sinh viên từ khóa K63 trở đi (bao gồm K63, K64, K65, K66, K67). "
+        "Xếp loại tốt nghiệp theo điểm trung bình tích lũy thang điểm 4 chia làm 4 mức (đã bỏ mức Trung bình khá so với K54–K62): "
+        "Xuất sắc (từ 3,60 đến 4,00), Giỏi (từ 3,20 đến 3,59), Khá (từ 2,50 đến 3,19) và Trung bình (từ 2,00 đến 2,49)."
+    ),
+)
+
+_META_1211 = VersionMetadata(
+    doc_number="1211/ĐHKTQD-QLĐT",
+    issued_date="2025-06-03",
+    effective_date="2025-06-03",
+    audience="Đại học chính quy",
+    cohort_from=63,
+    cohort_to=99,
+    validity_status="active",
+    relation_type="amends",
+    related_doc="712/QĐ-ĐHKTQD",
+)
+
 KNOWN_VERSIONS: dict[str, VersionMetadata] = {
     # ---- 1. Quy chế đào tạo trình độ đại học (5 phiên bản theo thời kỳ & khóa) ----
-    "1212. OCR quyche-daotao-daihoc K54-60": VersionMetadata(
-        doc_number="1212/QĐ-ĐHKTQD",
-        issued_date="2012-12-12",
-        effective_date="2012-12-12",
-        audience="Đại học chính quy",
-        cohort_from=54,
-        cohort_to=60,
-        validity_status="cohort_bound",
-        relation_type="replaced_by",
-        related_doc="389/QĐ-ĐHKTQD (từ K61), 712/QĐ-ĐHKTQD (hiện hành)",
-        note=(
-            "Quy chế đào tạo áp dụng cho sinh viên khóa K54–K60 (bao gồm K60). "
-            "Xếp loại tốt nghiệp (hạng tốt nghiệp) theo điểm trung bình tích lũy thang điểm 4 chia làm 5 hạng: "
-            "Xuất sắc (từ 3,60 đến 4,00), Giỏi (từ 3,20 đến 3,59), Khá (từ 2,50 đến 3,19), "
-            "Trung bình khá (từ 2,25 đến 2,49) và Trung bình (từ 2,00 đến 2,24)."
-        ),
-    ),
-    "389. OCR quyche-daotao-daihoc K61-62": VersionMetadata(
-        doc_number="389/QĐ-ĐHKTQD",
-        issued_date="2019-03-08",
-        effective_date="2019-03-08",
-        audience="Đại học chính quy",
-        cohort_from=61,
-        cohort_to=62,
-        validity_status="cohort_bound",
-        relation_type="replaced_by",
-        related_doc="1155/QĐ-ĐHKTQD (từ K63), 712/QĐ-ĐHKTQD (hiện hành)",
-        note=(
-            "Quy chế đào tạo áp dụng cho sinh viên khóa K61–K62 (bao gồm K61, K62). "
-            "Xếp loại tốt nghiệp (hạng tốt nghiệp) theo điểm trung bình tích lũy thang điểm 4 chia làm 5 hạng: "
-            "Xuất sắc (từ 3,60 đến 4,00), Giỏi (từ 3,20 đến 3,59), Khá (từ 2,50 đến 3,19), "
-            "Trung bình khá (từ 2,25 đến 2,49) và Trung bình (từ 2,00 đến 2,24)."
-        ),
-    ),
-    "1155. OCR quyche-daotao-daihoc K63 trodi": VersionMetadata(
-        doc_number="1155/QĐ-ĐHKTQD",
-        issued_date="2021-06-01",
-        effective_date="2021-06-01",
-        audience="Đại học chính quy",
-        cohort_from=63,
-        cohort_to=65,
-        validity_status="superseded",
-        relation_type="replaced_by",
-        related_doc="368/QĐ-ĐHKTQD (2024), 712/QĐ-ĐHKTQD (2025)",
-    ),
-    "QĐ 368_QUY CHẾ ĐÀO TẠO ĐẠI HỌC 2024-news": VersionMetadata(
-        doc_number="368/QĐ-ĐHKTQD",
-        issued_date="2024-04-12",
-        effective_date="2024-04-12",
-        audience="Đại học chính quy",
-        cohort_from=63,
-        cohort_to=66,
-        validity_status="superseded",
-        relation_type="replaced_by",
-        related_doc="712/QĐ-ĐHKTQD",
-    ),
-    "qd712_quy_che_dao_tao_dai_hoc_2025": VersionMetadata(
-        doc_number="712/QĐ-ĐHKTQD",
-        issued_date="2025-06-03",
-        effective_date="2025-06-03",
-        audience="Đại học chính quy",
-        cohort_from=63,
-        cohort_to=99,
-        validity_status="active",
-        relation_type="replaces",
-        related_doc="368/QĐ-ĐHKTQD, 1155/QĐ-ĐHKTQD",
-        note=(
-            "Quy chế đào tạo hiện hành (2025) áp dụng cho sinh viên từ khóa K63 trở đi (bao gồm K63, K64, K65, K66, K67). "
-            "Xếp loại tốt nghiệp theo điểm trung bình tích lũy thang điểm 4 chia làm 4 mức (đã bỏ mức Trung bình khá so với K54–K62): "
-            "Xuất sắc (từ 3,60 đến 4,00), Giỏi (từ 3,20 đến 3,59), Khá (từ 2,50 đến 3,19) và Trung bình (từ 2,00 đến 2,49)."
-        ),
-    ),
-    "CV 1211-03.6.2025-công bố Quy chế Đào tạo trình độ đại học": VersionMetadata(
-        doc_number="1211/ĐHKTQD-QLĐT",
-        issued_date="2025-06-03",
-        effective_date="2025-06-03",
-        audience="Đại học chính quy",
-        cohort_from=63,
-        cohort_to=99,
-        validity_status="active",
-        relation_type="amends",
-        related_doc="712/QĐ-ĐHKTQD",
-    ),
+    "QD_1212_QD_DHKTQD_Quy_dinh_dao_tao_tin_chi_2012": _META_1212,
+    "1212. OCR quyche-daotao-daihoc K54-60": _META_1212,
+    "389-Quyche-Daotao-Daihoc-K61-62": _META_389,
+    "389. OCR quyche-daotao-daihoc K61-62": _META_389,
+    "1155_Quy_che_Dao_tao_Dai_hoc_DHKTQD": _META_1155,
+    "1155. OCR quyche-daotao-daihoc K63 trodi": _META_1155,
+    "QD 368": _META_368,
+    "QĐ 368_QUY CHẾ ĐÀO TẠO ĐẠI HỌC 2024-news": _META_368,
+    "QD_712_2025_Quy_che_dao_tao_DHKTQD_Phan_1_Trang_1_33": _META_712,
+    "qd712_quy_che_dao_tao_dai_hoc_2025": _META_712,
+    "CV_1211_Cong_bo_Quy_che_Dao_tao_trinh_do_dai_hoc": _META_1211,
+    "CV 1211-03.6.2025-công bố Quy chế Đào tạo trình độ đại học": _META_1211,
 
-    # ---- 2. Thi kết thúc học phần & Sửa đổi bổ sung (QĐ 830 <- QĐ 1326) ----
+    # ---- 2. Thi kết thúc học phần & Sửa đổi bổ sung ----
+    "Quy_dinh_to_chuc_thi_ket_thuc_hoc_phan_NEU": VersionMetadata(
+        doc_number="320/QĐ-ĐHKTQD",
+        issued_date="2022-04-28",
+        effective_date="2022-04-28",
+        audience="Đại học chính quy (Tổ chức thi kết thúc học phần)",
+        validity_status="amended",
+        relation_type="amended_by",
+        related_doc="1326/QĐ-ĐHKTQD",
+    ),
     "qd_quy_dinh_thi_ket_thuc_hoc_phan": VersionMetadata(
         doc_number="830/QĐ-ĐHKTQD",
         issued_date="2022-04-22",
@@ -147,6 +177,15 @@ KNOWN_VERSIONS: dict[str, VersionMetadata] = {
         validity_status="amended",
         relation_type="amended_by",
         related_doc="1326/QĐ-ĐHKTQD",
+    ),
+    "1326-QD-DHKTQD-13-11-2024-Sua-doi-bo-sung-QD-830": VersionMetadata(
+        doc_number="1326/QĐ-ĐHKTQD",
+        issued_date="2024-11-13",
+        effective_date="2024-11-13",
+        audience="Đại học chính quy (Sửa đổi Quy định thi KTHP)",
+        validity_status="active",
+        relation_type="amends",
+        related_doc="830/QĐ-ĐHKTQD",
     ),
     "1326. OCR-QD-DHKTQD-13-11-2024- SUA DOI BO SUNG QD 830": VersionMetadata(
         doc_number="1326/QĐ-ĐHKTQD",
@@ -159,6 +198,15 @@ KNOWN_VERSIONS: dict[str, VersionMetadata] = {
     ),
 
     # ---- 3. Công nhận kết quả học tập, chuyển đổi tín chỉ, ECTS, ACCA & TOEFL ----
+    "QD_2081_Cong_nhan_ket_qua_hoc_tap_va_chuyen_doi_tin_chi": VersionMetadata(
+        doc_number="2081/QĐ-ĐHKTQD",
+        issued_date="2021-11-02",
+        effective_date="2021-11-02",
+        audience="Đại học chính quy (Công nhận & chuyển đổi tín chỉ)",
+        validity_status="amended",
+        relation_type="amended_by",
+        related_doc="554/QĐ-ĐHKTQD",
+    ),
     "QĐ_2081 Ban hành quy định Công nhận kết quả học tập và chuyển đổi tín chỉ": VersionMetadata(
         doc_number="2081/QĐ-ĐHKTQD",
         issued_date="2021-11-02",
@@ -167,6 +215,15 @@ KNOWN_VERSIONS: dict[str, VersionMetadata] = {
         validity_status="amended",
         relation_type="amended_by",
         related_doc="554/QĐ-ĐHKTQD",
+    ),
+    "QD_554_Sua_doi_bo_sung_Quy_dinh_chuyen_doi_tin_chi": VersionMetadata(
+        doc_number="554/QĐ-ĐHKTQD",
+        issued_date="2024-05-29",
+        effective_date="2024-05-29",
+        audience="Đại học chính quy (Công nhận & chuyển đổi tín chỉ)",
+        validity_status="active",
+        relation_type="amends",
+        related_doc="2081/QĐ-ĐHKTQD",
     ),
     "QĐ554_sửa đổi, bổ sung Quy định công nhận kết quả học tập và chuyển đổi tín chỉ trình độ đại học tại ĐH KTQD": VersionMetadata(
         doc_number="554/QĐ-ĐHKTQD",
@@ -177,6 +234,22 @@ KNOWN_VERSIONS: dict[str, VersionMetadata] = {
         relation_type="amends",
         related_doc="2081/QĐ-ĐHKTQD",
     ),
+    "Quy dinh BL VB2 CQ 2018_edited(T)": VersionMetadata(
+        doc_number="QĐ-VB2-2018/ĐHKTQD",
+        issued_date="2018-01-01",
+        effective_date="2018-01-01",
+        audience="Đào tạo Văn bằng 2 chính quy (Công nhận & chuyển đổi KQHT)",
+        validity_status="active",
+    ),
+    "QD-604_11-6-2024": VersionMetadata(
+        doc_number="604/QĐ-ĐHKTQD",
+        issued_date="2024-06-11",
+        effective_date="2024-06-11",
+        audience="Đại học chính quy (Xét chuẩn đầu ra & chuyển đổi tín chỉ ngoại ngữ)",
+        validity_status="active",
+        relation_type="amends",
+        related_doc="785/QĐ-ĐHKTQD",
+    ),
     "qd604_khong_chap_nhan_toefl_home_edition": VersionMetadata(
         doc_number="604/QĐ-ĐHKTQD",
         issued_date="2024-06-11",
@@ -186,23 +259,14 @@ KNOWN_VERSIONS: dict[str, VersionMetadata] = {
         relation_type="amends",
         related_doc="785/QĐ-ĐHKTQD",
     ),
-    "QĐ 374 ngày 28.03.2025 V.v ban hành Hướng dẫn chuyển đổi ECTS_NEU_2025": VersionMetadata(
+    "QD_374_Huong_dan_chuyen_doi_ECTS_NEU_2025": VersionMetadata(
         doc_number="374/QĐ-ĐHKTQD",
         issued_date="2025-03-28",
         effective_date="2025-03-28",
         audience="Đại học chính quy (Chuyển đổi tín chỉ Châu Âu ECTS)",
         validity_status="active",
     ),
-    "QĐ 374 ngày 28.03.2025_Hướng dẫn chuyển đổi ECTS_NEU_2025_Ban hành": VersionMetadata(
-        doc_number="374/QĐ-ĐHKTQD (HD)",
-        issued_date="2025-03-28",
-        effective_date="2025-03-28",
-        audience="Phụ lục Hướng dẫn chuyển đổi tín chỉ Châu Âu (ECTS)",
-        validity_status="active",
-        relation_type="amends",
-        related_doc="374/QĐ-ĐHKTQD",
-    ),
-    "QĐ CÔNG NHẬN KẾT QUẢ ACCA": VersionMetadata(
+    "QD_Cong_nhan_ket_qua_ACCA (1)": VersionMetadata(
         doc_number="257/QĐ-ĐHKTQD",
         issued_date="2024-05-24",
         effective_date="2024-05-24",
@@ -210,28 +274,17 @@ KNOWN_VERSIONS: dict[str, VersionMetadata] = {
         validity_status="active",
     ),
 
-    # ---- 4. Quy chế tuyển sinh & Đề án tuyển sinh theo từng năm ----
-    "ĐỀ ÁN TUYỂN SINH ĐẠI HỌC NĂM 2023-CẬP NHẬT 13.4.2023": VersionMetadata(
-        doc_number="Đề án TS 2023",
-        issued_date="2023-04-13",
-        effective_date="2023-04-13",
-        audience="Thí sinh tuyển sinh ĐHCQ năm 2023 (Khóa K65)",
-        cohort_from=65,
-        cohort_to=65,
-        validity_status="superseded",
-        relation_type="replaced_by",
-        related_doc="Đề án TS 2024, 715/QĐ-ĐHKTQD",
-    ),
-    "ĐỀ ÁN TUYỂN SINH DHCQ 2024": VersionMetadata(
-        doc_number="Đề án TS 2024",
-        issued_date="2024-04-01",
-        effective_date="2024-04-01",
-        audience="Thí sinh tuyển sinh ĐHCQ năm 2024 (Khóa K66)",
-        cohort_from=66,
-        cohort_to=66,
+    # ---- 4. Quy chế tuyển sinh & Đề án tuyển sinh ----
+    "De_an_TSDH_nam_2025_NEU": VersionMetadata(
+        doc_number="06/QĐ-ĐHKTQD",
+        issued_date="2025-01-03",
+        effective_date="2025-01-03",
+        audience="Thí sinh tuyển sinh ĐHCQ năm 2025 (Khóa K67)",
+        cohort_from=67,
+        cohort_to=67,
         validity_status="active",
     ),
-    "QĐ 715-03.6.2025-Quy chế tuyển sinh đại học": VersionMetadata(
+    "QĐ số 715": VersionMetadata(
         doc_number="715/QĐ-ĐHKTQD",
         issued_date="2025-06-03",
         effective_date="2025-06-03",
@@ -242,7 +295,7 @@ KNOWN_VERSIONS: dict[str, VersionMetadata] = {
         relation_type="replaces",
         related_doc="Quy chế tuyển sinh trước năm 2025",
     ),
-    "CV-2457": VersionMetadata(
+    "CV-2457_BGDDT-GDDH_Tuyen-sinh-2025": VersionMetadata(
         doc_number="2457/BGDĐT-GDĐH",
         issued_date="2025-05-19",
         effective_date="2025-05-19",
@@ -250,8 +303,8 @@ KNOWN_VERSIONS: dict[str, VersionMetadata] = {
         validity_status="active",
     ),
 
-    # ---- 5. Quy trình học vụ, Thủ tục hành chính công & Quản lý đào tạo ----
-    "QD267_ban hành quy trình học vụ Quản lý đào tạo Đại học chính quy.pdf": VersionMetadata(
+    # ---- 5. Quy trình học vụ, Thực tập/KLTN, Mở ngành, Giáo trình & TTHC ----
+    "QD_267_Quy_trinh_hoc_vu_Quan_ly_dao_tao_DHCQ": VersionMetadata(
         doc_number="267/QĐ-ĐHKTQD",
         issued_date="2023-03-21",
         effective_date="2023-03-21",
@@ -260,7 +313,16 @@ KNOWN_VERSIONS: dict[str, VersionMetadata] = {
         relation_type="replaced_by",
         related_doc="229/QĐ-ĐHKTQD",
     ),
-    "QĐ229_Quy trinh quan ly đào tạo ĐHCQ_0001": VersionMetadata(
+    "2. final 22.3.2023-Quy trình học vụ QLĐT ĐHCQ tại NEU năm 2023": VersionMetadata(
+        doc_number="267/QĐ-ĐHKTQD (PL)",
+        issued_date="2023-03-21",
+        effective_date="2023-03-21",
+        audience="Đại học chính quy (Phụ lục chi tiết 32 quy trình học vụ QLĐT)",
+        validity_status="active",
+        relation_type="amends",
+        related_doc="267/QĐ-ĐHKTQD",
+    ),
+    "QD_229_Quy_trinh_quan_ly_dao_tao_DHCQ": VersionMetadata(
         doc_number="229/QĐ-ĐHKTQD",
         issued_date="2024-03-07",
         effective_date="2024-03-07",
@@ -269,74 +331,99 @@ KNOWN_VERSIONS: dict[str, VersionMetadata] = {
         relation_type="replaces",
         related_doc="267/QĐ-ĐHKTQD",
     ),
-    "2024. OCR_QĐ1355_Thủ tục hành chính công NEU": VersionMetadata(
+    "2024_QD1135_Thu_tuc_hanh_chinh_cong_NEU": VersionMetadata(
         doc_number="1135/QĐ-ĐHKTQD",
         issued_date="2024-10-04",
         effective_date="2024-10-04",
         audience="Người học tại ĐHKTQD (Danh mục thủ tục hành chính công)",
         validity_status="active",
     ),
-    "KH số 474": VersionMetadata(
+    "KH-474_11-3-2025": VersionMetadata(
         doc_number="474/KH-ĐHKTQD",
         issued_date="2025-03-11",
         effective_date="2025-03-11",
         audience="Sinh viên ĐHCQ quá thời hạn tối đa đào tạo (4 năm) năm 2025",
         validity_status="active",
     ),
+    "Quyet_dinh_501_QD-DHKTQD_Quy_trinh_thuc_tap_KLTN": VersionMetadata(
+        doc_number="501/QĐ-ĐHKTQD",
+        issued_date="2026-05-07",
+        effective_date="2026-05-07",
+        audience="Sinh viên ĐHCQ (Quy trình Chuyên đề thực tế, Thực tập & Khóa luận tốt nghiệp)",
+        validity_status="active",
+    ),
+    "QD_713_03_06_2025_Quy_dinh_mo_nganh_CTDT_Hoan_chinh": VersionMetadata(
+        doc_number="713/QĐ-ĐHKTQD",
+        issued_date="2025-06-03",
+        effective_date="2025-06-03",
+        audience="Đơn vị đào tạo (Mở ngành, xây dựng, thẩm định & ban hành CTĐT)",
+        validity_status="active",
+    ),
+    "QD_411_Quy_dinh_bien_soan_giao_trinh_TLGD": VersionMetadata(
+        doc_number="411/QĐ-ĐHKTQD",
+        issued_date="2024-04-26",
+        effective_date="2024-04-26",
+        audience="Giảng viên & đơn vị đào tạo (Giáo trình, tài liệu giảng dạy)",
+        validity_status="superseded",
+        relation_type="replaced_by",
+        related_doc="714/QĐ-ĐHKTQD",
+    ),
+    "QD-714-03.6.2025-Quy-dinh-giao-trinh": VersionMetadata(
+        doc_number="714/QĐ-ĐHKTQD",
+        issued_date="2025-06-03",
+        effective_date="2025-06-03",
+        audience="Giảng viên & đơn vị đào tạo (Biên soạn, thẩm định & sử dụng giáo trình, TLGD)",
+        validity_status="active",
+        relation_type="replaces",
+        related_doc="411/QĐ-ĐHKTQD",
+    ),
 
     # ---- 6. Học bổng, Công tác người học, ĐRL, Liêm chính học thuật, Giảng dạy ----
-    "qd110_quy_che_hoc_bong": VersionMetadata(
+    "QD_110_Quy_che_xet_cap_hoc_bong": VersionMetadata(
         doc_number="110/QĐ-ĐHKTQD",
         issued_date="2022-01-19",
         effective_date="2022-01-19",
         audience="Sinh viên Đại học chính quy (Xét, cấp học bổng)",
         validity_status="active",
     ),
-    "qd111_quy_che_cong_tac_nguoi_hoc": VersionMetadata(
+    "QD_111_Quy_che_cong_tac_nguoi_hoc": VersionMetadata(
         doc_number="111/QĐ-ĐHKTQD",
         issued_date="2022-01-19",
         effective_date="2022-01-19",
         audience="Sinh viên Đại học chính quy (Công tác người học)",
         validity_status="active",
     ),
-    "QD-ban-hanh-quy-che-danh-gia-DRL-2018 (scan)": VersionMetadata(
-        doc_number="193/QĐ-ĐHKTQD",
+    "Quy_che_danh_gia_ket_qua_ren_luyen_SV_NEU_2018": VersionMetadata(
+        doc_number="1593/QĐ-ĐHKTQD",
         issued_date="2018-09-18",
         effective_date="2018-09-18",
         audience="Sinh viên Đại học chính quy (Đánh giá kết quả rèn luyện)",
         validity_status="active",
     ),
-    "qd1786_liem_chinh_hoc_thuat": VersionMetadata(
+    "1786-QD-DHKTQD-12-10-2021-Quy-dinh-ve-Liem-chinh-hoc-thuat": VersionMetadata(
         doc_number="1786/QĐ-ĐHKTQD",
         issued_date="2021-10-12",
         effective_date="2021-10-12",
         audience="Toàn trường (Liêm chính học thuật trong học tập, đào tạo & NCKH)",
         validity_status="active",
     ),
-    "qd317_day_hoc_lecture_seminar": VersionMetadata(
+    "QD_317_QD_DHKTQD_Day_va_hoc_theo_mo_hinh_Lecture_Seminar_2023": VersionMetadata(
         doc_number="317/QĐ-ĐHKTQD",
         issued_date="2023-04-06",
         effective_date="2023-04-06",
         audience="Đại học chính quy (Mô hình dạy và học Lecture/Seminar)",
         validity_status="active",
     ),
-    "QĐ411_ban hành Quy định việc biên soạn, lựa chọn, thẩm định, duyệt và sử dụng TLGD, giáo trình giáo dục ĐH của Trường ĐHKTQD": VersionMetadata(
-        doc_number="411/QĐ-ĐHKTQD",
-        issued_date="2024-04-26",
-        effective_date="2024-04-26",
-        audience="Giảng viên & đơn vị đào tạo (Giáo trình, tài liệu giảng dạy)",
-        validity_status="active",
-    ),
 
     # ---- 7. Chương trình AEP & Đào tạo Thạc sĩ ----
-    "Quy định đào tạo AEP": VersionMetadata(
-        doc_number="QĐ-AEP/ĐHKTQD",
+    "QD_131_Quy_dinh_dao_tao_AEP_Tien_tien_CLC_POHE": VersionMetadata(
+        doc_number="131/QĐ-ĐHKTQD",
         issued_date="2024-01-30",
         effective_date="2024-01-30",
         audience="Chương trình Tiên tiến, Chất lượng cao và POHE (AEP)",
         validity_status="active",
     ),
-    "DeanTA": VersionMetadata(
+    "De_an_dao_tao_tieng_Anh_K63": VersionMetadata(
         doc_number="2653/QĐ-ĐHKTQD",
         issued_date="2021-12-20",
         effective_date="2021-12-20",
@@ -345,95 +432,79 @@ KNOWN_VERSIONS: dict[str, VersionMetadata] = {
         cohort_to=99,
         validity_status="active",
     ),
-    "QD_10_14012022": VersionMetadata(
+    "QD_10_14012022-v2": VersionMetadata(
         doc_number="10/QĐ-ĐHKTQD",
         issued_date="2022-01-14",
         effective_date="2022-01-14",
         audience="Đào tạo trình độ Thạc sĩ",
         validity_status="active",
     ),
-    "Khung CTDT thacsi 2022": VersionMetadata(
-        doc_number="10/QĐ-ĐHKTQD (Khung)",
-        issued_date="2022-01-14",
-        effective_date="2022-01-14",
-        audience="Đào tạo trình độ Thạc sĩ (Khung chương trình đào tạo)",
-        validity_status="active",
-        relation_type="amends",
-        related_doc="10/QĐ-ĐHKTQD",
-    ),
-    "QD743 ve De an và Luan van thac si.pdf": VersionMetadata(
-        doc_number="743/QĐ-ĐHKTQD",
-        issued_date="2025-03-19",
-        effective_date="2025-03-19",
-        audience="Đào tạo trình độ Thạc sĩ (Đề án và Luận văn tốt nghiệp)",
-        validity_status="active",
-    ),
-    "QUY TRINH to chuc bao ve LVThS truc tuyen": VersionMetadata(
+    "QD_646_Quy_trinh_to_chuc_bao_ve_LVThS_truc_tuyen": VersionMetadata(
         doc_number="646/QĐ-ĐHKTQD",
         issued_date="2021-09-15",
         effective_date="2021-09-15",
         audience="Đào tạo trình độ Thạc sĩ (Bảo vệ luận văn trực tuyến)",
         validity_status="active",
     ),
+    "Quy trình tạm thời về tổ chức bảo vệ luận văn thạc sĩ theo phương thức trực tuyến": VersionMetadata(
+        doc_number="646/QĐ-ĐHKTQD (TB)",
+        issued_date="2021-09-15",
+        effective_date="2021-09-15",
+        audience="Đào tạo trình độ Thạc sĩ (Thông báo bảo vệ luận văn trực tuyến & Turnitin)",
+        validity_status="active",
+        relation_type="amends",
+        related_doc="646/QĐ-ĐHKTQD",
+    ),
+    "Quy trình thủ tục bảo vệ luận văn,đề án thạc sĩ năm 2025": VersionMetadata(
+        doc_number="QT-BV-LVThS-2025",
+        issued_date="2025-01-01",
+        effective_date="2025-01-01",
+        audience="Đào tạo trình độ Thạc sĩ (Thủ tục bảo vệ luận văn, đề án thạc sĩ 2025)",
+        validity_status="active",
+    ),
+    "Quy trinh bao ve de an TV - Hoc vien - Up": VersionMetadata(
+        doc_number="QT-BV-DATN-ThS",
+        issued_date="2023-01-01",
+        effective_date="2023-01-01",
+        audience="Đào tạo trình độ Thạc sĩ (Quy trình làm thủ tục bảo vệ Đề án tốt nghiệp)",
+        validity_status="active",
+    ),
 
-    # ---- 8. Văn bản pháp quy của Bộ GD&ĐT & Trung ương ----
-    "18. OCR bgddt": VersionMetadata(
+    # ---- 8. Văn bản pháp quy của Bộ GD&ĐT ----
+    "Thong_tu_18_2025_TT_BGDDT_Hoan_Chinh": VersionMetadata(
         doc_number="18/2025/TT-BGDĐT",
         issued_date="2025-09-15",
         effective_date="2025-09-15",
         audience="Công tác tư vấn học đường & công tác xã hội trong trường học (Bộ GD&ĐT)",
         validity_status="active",
     ),
-    "21. OCR bgddt": VersionMetadata(
-        doc_number="21/2025/TT-BGDĐT",
-        issued_date="2025-09-23",
-        effective_date="2025-09-23",
-        audience="Nhà giáo cơ sở giáo dục công lập (Chế độ lương dạy thêm giờ - Bộ GD&ĐT)",
-        validity_status="active",
-    ),
-    "Thông tư 8-2025-TT-BGDĐT Quy định thời hạn lưu trữ hồ sơ, tài liệu thuộc lĩnh vực giáo dục và đào tạo": VersionMetadata(
+    "Thong_tu_08_2025_TT_BGDDT_Thoi_han_luu_tru_ho_so_tai_lieu": VersionMetadata(
         doc_number="08/2025/TT-BGDĐT",
         issued_date="2025-05-12",
         effective_date="2025-05-12",
         audience="Toàn ngành GD&ĐT (Thời hạn lưu trữ hồ sơ, tài liệu)",
         validity_status="active",
     ),
-    "Công văn-4820-BGDĐT-HSSV": VersionMetadata(
-        doc_number="4820/BGDĐT-HSSV",
-        issued_date="2025-08-15",
-        effective_date="2025-08-15",
-        audience="Công tác học sinh, sinh viên năm học 2025–2026 (Bộ GD&ĐT)",
-        validity_status="active",
-    ),
-    "Quyết định-1645-QĐ-BGDĐT": VersionMetadata(
+    "QD_1645_Danh_muc_CSDL_dung_chung_va_du_lieu_mo_BGDDT": VersionMetadata(
         doc_number="1645/QĐ-BGDĐT",
-        issued_date="2025-06-01",
-        effective_date="2025-06-01",
+        issued_date="2025-06-20",
+        effective_date="2025-06-20",
         audience="Danh mục CSDL dùng chung & dữ liệu mở (Bộ GD&ĐT)",
         validity_status="active",
     ),
-    "Quyết định-1709-QĐ-BGDĐT": VersionMetadata(
+    "QD_1709_Cong_bo_TTHC_noi_bo_BGDDT": VersionMetadata(
         doc_number="1709/QĐ-BGDĐT",
         issued_date="2025-06-27",
         effective_date="2025-06-27",
         audience="Thủ tục hành chính nội bộ (Bộ GD&ĐT)",
         validity_status="active",
     ),
-    "Quyết định-2333-QĐ-BGDĐT": VersionMetadata(
+    "QD-2333-QD-BGDDT_Chuan-CTDT-Moi-truong": VersionMetadata(
         doc_number="2333/QĐ-BGDĐT",
         issued_date="2025-08-18",
         effective_date="2025-08-18",
         audience="Chuẩn CTĐT đại học lĩnh vực Môi trường (Bộ GD&ĐT)",
         validity_status="active",
-    ),
-    "Chỉ thị 41 OCR": VersionMetadata(
-        doc_number="41-CT/TW",
-        issued_date="2024-12-26",
-        effective_date="2024-12-26",
-        audience="Công tác thi đua, khen thưởng (Bộ Chính trị)",
-        validity_status="active",
-        relation_type="replaces",
-        related_doc="34-CT/TW (2014)",
     ),
 }
 
@@ -444,6 +515,7 @@ _FULL_DOC_CODE_RE = re.compile(
 _DOC_NUM_RE = re.compile(
     r"(?:QĐ|QD|CV|TT|Chỉ thị)[-_.\s]*(?:số\s*)?(\d{1,4})(?:[-/](\d{4}))?", _I
 )
+_PROC_SHEET_RE = re.compile(r"^(\d{1,2})\.\s*(.+)$")
 _COHORT_RANGE_RE = re.compile(r"\bK(\d{2})\s*[-–_]\s*K?(\d{2})\b", _I)
 _COHORT_OPEN_RE = re.compile(r"\bK(\d{2})\s*(?:trở đi|trodi|trở lên)\b", _I)
 _COHORT_QUERY_RE = re.compile(r"\b(?:khóa\s*k?|k)(\d{2})\b", _I)
@@ -451,14 +523,79 @@ _DATE_RE = re.compile(r"(\d{1,2})[./-](\d{1,2})[./-](20\d{2})")
 _YEAR_RE = re.compile(r"\b(20\d{2})\b")
 
 
+def load_version_overrides(path: Path | None = None) -> dict[str, VersionMetadata]:
+    """Đọc siêu dữ liệu phiên bản do Admin tùy chỉnh trên web (lưu trong `evals/data/version_overrides.json`)."""
+    target = path or _OVERRIDES_FILE
+    if not target.exists():
+        return {}
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        out: dict[str, VersionMetadata] = {}
+        for title, item in raw.items():
+            if not isinstance(item, dict):
+                continue
+            out[title] = VersionMetadata(
+                doc_number=str(item.get("doc_number") or ""),
+                issued_date=str(item.get("issued_date") or ""),
+                effective_date=str(item.get("effective_date") or ""),
+                audience=str(item.get("audience") or "Đại học chính quy"),
+                cohort_from=int(item["cohort_from"]) if item.get("cohort_from") not in (None, "") else None,
+                cohort_to=int(item["cohort_to"]) if item.get("cohort_to") not in (None, "") else None,
+                validity_status=str(item.get("validity_status") or "active"),
+                relation_type=str(item.get("relation_type") or ""),
+                related_doc=str(item.get("related_doc") or ""),
+                note=str(item.get("note") or ""),
+            )
+        return out
+    except Exception:
+        return {}
+
+
+def save_version_override(title: str, meta: VersionMetadata, path: Path | None = None) -> Path:
+    """Lưu tùy chỉnh siêu dữ liệu phiên bản vào `evals/data/version_overrides.json`."""
+    target = path or _OVERRIDES_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
+    data[title] = asdict(meta)
+    target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return target
+
+
+def delete_version_override(title: str, path: Path | None = None) -> None:
+    target = path or _OVERRIDES_FILE
+    if not target.exists():
+        return
+    data = json.loads(target.read_text(encoding="utf-8"))
+    if title in data:
+        data.pop(title, None)
+        target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 def extract_version_metadata(title: str, text: str = "") -> VersionMetadata:
-    """Trích xuất siêu dữ liệu phiên bản từ danh mục chuẩn 42 văn bản hoặc tự động phân tích cho file mới."""
+    """Trích xuất siêu dữ liệu phiên bản từ tùy chỉnh Admin, danh mục chuẩn, hoặc tự động phân tích."""
+    overrides = load_version_overrides()
+    if title in overrides:
+        return overrides[title]
     if title in KNOWN_VERSIONS:
         return KNOWN_VERSIONS[title]
     if len(title) >= 10:
         for k, meta in KNOWN_VERSIONS.items():
-            if title.startswith(k) or k.startswith(title):
+            if len(k) >= 10 and (title.startswith(k) or k.startswith(title)):
                 return meta
+
+    # Phiếu quy trình học vụ đánh số `1.` .. `32.` (ban hành kèm QĐ 267/QĐ-ĐHKTQD, cập nhật 2023–2024)
+    if m_proc := _PROC_SHEET_RE.match(title.strip()):
+        proc_no = int(m_proc.group(1))
+        proc_name = m_proc.group(2).strip()
+        is_2024 = "2024" in title
+        issued = "2024-01-01" if is_2024 else "2023-03-21"
+        return VersionMetadata(
+            doc_number=f"267/QĐ-ĐHKTQD (QT-{proc_no:02d})",
+            issued_date=issued,
+            effective_date=issued,
+            audience=f"Đại học chính quy (Quy trình học vụ: {proc_name[:70]})",
+            validity_status="active",
+        )
 
     doc_num = ""
     if m_full := _FULL_DOC_CODE_RE.search(title) or _FULL_DOC_CODE_RE.search(text[:1000]):

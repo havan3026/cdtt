@@ -2,7 +2,77 @@
 
 from __future__ import annotations
 
+import re
+
 from quycheneu.storage import content_tokens
+
+# Unambiguous Vietnamese student shorthand / teencode and NEU academic abbreviations.
+# Boundary guards (?<![\w@./-]) ... (?![\w@./-]) protect emails (qldt@neu.edu.vn),
+# URLs, document codes, and cohort tags (K60, K63, K66).
+_SHORTHAND_RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(rf"(?<![\w@./-]){pat}(?![\w@./-])", re.IGNORECASE), repl)
+    for pat, repl in (
+        # Multi-word phrases & common unambiguous Vietnamese academic typos first
+        (r"học\s+bổn", "học bổng"),
+        (r"rèn\s+luyên", "rèn luyện"),
+        (r"tốt\s+nghiêp", "tốt nghiệp"),
+        (r"tích\s+luy", "tích lũy"),
+        (r"quy\s+chê", "quy chế"),
+        (r"cảnh\s+báo\s+học\s+tâp", "cảnh báo học tập"),
+        (r"đủ\s+(?:đk|dk)", "đủ điều kiện"),
+        (r"(?:đk|dk)\s+học\s+phần", "đăng ký học phần"),
+        (r"(?:đk|dk)\s+tín\s+chỉ", "đăng ký tín chỉ"),
+        (r"bao\s+h", "bao giờ"),
+        (r"làm\s+j", "làm gì"),
+        (r"cần\s+j", "cần gì"),
+        (r"là\s+j", "là gì"),
+        (r"có\s+j", "có gì"),
+        # Unambiguous chat / teencode shorthand
+        (r"(?:ko|k0|khong|k)", "không"),
+        (r"(?:đc|dc)", "được"),
+        (r"j", "gì"),
+        (r"(?:bn|nhiu)", "bao nhiêu"),
+        (r"(?<!bao\s)nhiêu", "bao nhiêu"),
+        (r"(?:ntn|tnao|tnào)", "như thế nào"),
+        (r"bh", "bao giờ"),
+        (r"trc", "trước"),
+        (r"(?:đag|dg)", "đang"),
+        (r"(?:mng|mn)", "mọi người"),
+        # Unambiguous NEU academic abbreviations
+        (r"đtbtl|dtbtl", "điểm trung bình tích lũy"),
+        (r"đtbc|dtbc", "điểm trung bình chung"),
+        (r"đtb|dtb", "điểm trung bình"),
+        (r"đrl|drl", "điểm rèn luyện"),
+        (r"hbkkht|hbkk|kkht", "học bổng khuyến khích học tập"),
+        (r"hb", "học bổng"),
+        (r"đkhp|dkhp", "đăng ký học phần"),
+        (r"kltn", "khóa luận tốt nghiệp"),
+        (r"tttn", "thực tập tốt nghiệp"),
+        (r"cđr|cdr", "chuẩn đầu ra"),
+        (r"ctđt|ctdt", "chương trình đào tạo"),
+        (r"qcđt|qcdt", "quy chế đào tạo"),
+        (r"qlđt|qldt", "quản lý đào tạo"),
+        (r"ctsv", "công tác chính trị và quản lý sinh viên"),
+        (r"đhcq|dhcq", "đại học chính quy"),
+        (r"vb2", "văn bằng 2"),
+        (r"sđh|sdh", "sau đại học"),
+        (r"sdt", "số điện thoại"),
+        (r"sv", "sinh viên"),
+        (r"gv", "giảng viên"),
+        (r"hk", "học kỳ"),
+        (r"tc", "tín chỉ"),
+    )
+)
+
+
+def normalize_student_query(text: str) -> str:
+    """Expand common Vietnamese student shorthand/abbreviations ('ko', 'đc', 'j', 'bn', 'đrl', 'hb'...)
+    into standard Vietnamese for routing, fact lookup, memory, and BM25 retrieval.
+    """
+    out = text
+    for pat, repl in _SHORTHAND_RULES:
+        out = pat.sub(repl, out)
+    return re.sub(r"\s{2,}", " ", out).strip()
 
 GENERIC = frozenset({"notes", "note", "book", "books", "slides", "chapter", "page", "pdf", "document",
                      "documents", "file", "course", "get", "got", "find", "need"})

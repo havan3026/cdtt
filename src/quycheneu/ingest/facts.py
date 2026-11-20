@@ -18,7 +18,7 @@ _REG_RULES: list[tuple[re.Pattern[str], str, callable]] = [
     # 1. Số hiệu quyết định ban hành quy chế đào tạo đại học
     (
         re.compile(
-            r"Số:\s*(\d+\s*/\s*QĐ-ĐHKTQD).{0,80}?năm\s*(20\d{2}).{0,160}?"
+            r"Số:\s*(\d+\s*/\s*QĐ-ĐHKTQD).{0,150}?năm\s*(20\d{2}).{0,160}?"
             r"(Quy chế đào tạo trình độ đại học)", _I
         ),
         "Quy chế đào tạo trình độ đại học của NEU ban hành theo quyết định số mấy",
@@ -47,7 +47,8 @@ _REG_RULES: list[tuple[re.Pattern[str], str, callable]] = [
     # 5. Quy đổi thang điểm 10 sang điểm chữ (từ 9,0 đến 10 -> A+, ...)
     (
         re.compile(
-            r"Từ\s+(9[.,]0)\s+đến\s+(10)\s+(A\+)(?:\s+(\d[.,]\d))?", _I
+            r"Từ\s+(9[.,]0)\s+đến\s+(10)(?:;\s*(?:Thang\s+)?điểm\s+chữ\s*:\s*|\s+)(A\+)"
+            r"(?:(?:;\s*Thang\s+điểm\s+4\s*:\s*|\s+)(\d[.,]\d))?", _I
         ),
         "Điểm từ 9,0 đến 10 trên thang điểm 10 tương ứng với điểm chữ nào",
         lambda m: f"Điểm chữ {m.group(3)}" + (f" (thang điểm 4: {m.group(4)})" if m.group(4) else ""),
@@ -144,6 +145,113 @@ _REG_RULES: list[tuple[re.Pattern[str], str, callable]] = [
         re.compile(r"Đình chỉ thi\s*:\s*([^.]{20,240}thi hộ[^.]{0,160})", _I),
         "Hành vi nào trong kỳ thi kết thúc học phần bị đình chỉ thi",
         lambda m: m.group(1).strip(),
+    ),
+    # 17. Phân loại điểm rèn luyện (Quy chế đánh giá kết quả rèn luyện - Điều 5)
+    (
+        re.compile(r"Từ\s+(90)\s+đến\s+(100)\s*điểm\s*:\s*loại\s+(Xuất sắc)", _I),
+        "Điểm rèn luyện loại Xuất sắc (xếp loại kết quả rèn luyện)",
+        lambda m: f"Từ {m.group(1)} đến {m.group(2)} điểm (loại {m.group(3)})",
+    ),
+    (
+        re.compile(r"Từ\s+(80)\s+đến\s+dưới\s+(90)\s*điểm\s*:\s*loại\s+(Tốt)", _I),
+        "Điểm rèn luyện loại Tốt (xếp loại kết quả rèn luyện)",
+        lambda m: f"Từ {m.group(1)} đến dưới {m.group(2)} điểm (loại {m.group(3)})",
+    ),
+    (
+        re.compile(r"Từ\s+(65)\s+đến\s+dưới\s+(80)\s*điểm\s*:\s*loại\s+(Khá)", _I),
+        "Điểm rèn luyện loại Khá (xếp loại kết quả rèn luyện)",
+        lambda m: f"Từ {m.group(1)} đến dưới {m.group(2)} điểm (loại {m.group(3)})",
+    ),
+    (
+        re.compile(r"Từ\s+(50)\s+đến\s+dưới\s+(65)\s*điểm\s*:\s*loại\s+(Trung bình)", _I),
+        "Điểm rèn luyện loại Trung bình (xếp loại kết quả rèn luyện)",
+        lambda m: f"Từ {m.group(1)} đến dưới {m.group(2)} điểm (loại {m.group(3)})",
+    ),
+    (
+        re.compile(r"Từ\s+(35)\s+đến\s+dưới\s+(50)\s*điểm\s*:\s*loại\s+(Yếu)", _I),
+        "Điểm rèn luyện loại Yếu (xếp loại kết quả rèn luyện)",
+        lambda m: f"Từ {m.group(1)} đến dưới {m.group(2)} điểm (loại {m.group(3)})",
+    ),
+    (
+        re.compile(r"Dưới\s+(35)\s*điểm\s*:\s*loại\s+(Kém)", _I),
+        "Điểm rèn luyện loại Kém (xếp loại kết quả rèn luyện)",
+        lambda m: f"Dưới {m.group(1)} điểm (loại {m.group(2)})",
+    ),
+    (
+        re.compile(
+            r"Từ\s+90\s+đến\s+100\s*điểm\s*:\s*loại\s+Xuất sắc.{0,40}?"
+            r"Từ\s+80\s+đến\s+dưới\s+90\s*điểm\s*:\s*loại\s+Tốt",
+            _I,
+        ),
+        "Điểm rèn luyện loại Giỏi (xếp loại kết quả rèn luyện)",
+        lambda _m: (
+            "Quy chế đánh giá kết quả rèn luyện không có bậc 'Giỏi' mà dùng bậc 'Tốt' "
+            "(mức ngay dưới Xuất sắc): từ 80 đến dưới 90 điểm. Thang đầy đủ: "
+            "Xuất sắc (90–100), Tốt (80 đến dưới 90), Khá (65 đến dưới 80), "
+            "Trung bình (50 đến dưới 65), Yếu (35 đến dưới 50), Kém (dưới 35)"
+        ),
+    ),
+    # 18. Học bổng khuyến khích học tập — Điều 5 & Điều 7 (QĐ 110)
+    (
+        re.compile(
+            r"Mức học bổng loại xuất sắc.{0,220}?(9[.,]0)\s*điểm.{0,120}?(90)\s*điểm.{0,260}?"
+            r"Mức học bổng loại giỏi.{0,220}?(8[.,]0)\s*điểm.{0,40}?(9[.,]0)\s*điểm.{0,120}?(80)\s*điểm.{0,260}?"
+            r"Mức học bổng loại khá.{0,220}?(7[.,]0)\s*điểm.{0,40}?(8[.,]0)\s*điểm.{0,120}?(65)\s*điểm",
+            _I,
+        ),
+        "Bao nhiêu điểm thì được học bổng (các mức điểm xét cấp học bổng khuyến khích học tập)",
+        lambda m: (
+            f"Gồm 3 mức theo điểm trung bình tích lũy xét học bổng (thang 10) và điểm rèn luyện (Điều 7, QĐ 110): "
+            f"Loại Khá (ĐTB từ {m.group(6)} đến dưới {m.group(7)} và ĐRL từ {m.group(8)} điểm trở lên, mức = 100% học phí); "
+            f"Loại Giỏi (ĐTB từ {m.group(3)} đến dưới {m.group(4)} và ĐRL từ {m.group(5)} điểm trở lên, mức = 105% loại Khá); "
+            f"Loại Xuất sắc (ĐTB từ {m.group(1)} trở lên và ĐRL từ {m.group(2)} điểm trở lên, mức = 110% loại Khá). "
+            f"Đồng thời mọi học phần trong kỳ đạt từ 4,5/10 trở lên, đăng ký đủ tối thiểu 15 tín chỉ (12 TC với năm nhất) "
+            f"và không bị kỷ luật từ khiển trách trở lên (Điều 5)"
+        ),
+    ),
+    (
+        re.compile(
+            r"Mức học bổng loại xuất sắc.{0,220}?(9[.,]0)\s*điểm.{0,120}?(90)\s*điểm.{0,120}?(110%)",
+            _I,
+        ),
+        "Học bổng loại Xuất sắc bao nhiêu điểm (mức học bổng khuyến khích học tập)",
+        lambda m: (
+            f"ĐTB tích lũy xét học bổng từ {m.group(1)} điểm trở lên (thang 10) và điểm rèn luyện loại Xuất sắc "
+            f"(từ {m.group(2)} điểm trở lên); mức học bổng bằng {m.group(3)} mức học bổng loại Khá"
+        ),
+    ),
+    (
+        re.compile(
+            r"Mức học bổng loại giỏi.{0,220}?(8[.,]0)\s*điểm\s*đến\s*dưới\s*(9[.,]0)\s*điểm.{0,120}?(80)\s*điểm.{0,120}?(105%)",
+            _I,
+        ),
+        "Học bổng loại Giỏi bao nhiêu điểm (mức học bổng khuyến khích học tập)",
+        lambda m: (
+            f"ĐTB tích lũy xét học bổng từ {m.group(1)} đến dưới {m.group(2)} điểm (thang 10) và điểm rèn luyện từ loại Tốt "
+            f"(từ {m.group(3)} điểm trở lên); mức học bổng bằng {m.group(4)} mức học bổng loại Khá"
+        ),
+    ),
+    (
+        re.compile(
+            r"Mức học bổng loại khá.{0,220}?(7[.,]0)\s*điểm\s*đến\s*dưới\s*(8[.,]0)\s*điểm.{0,120}?(65)\s*điểm",
+            _I,
+        ),
+        "Học bổng loại Khá bao nhiêu điểm (mức học bổng khuyến khích học tập)",
+        lambda m: (
+            f"ĐTB tích lũy xét học bổng từ {m.group(1)} đến dưới {m.group(2)} điểm (thang 10) và điểm rèn luyện từ loại Khá "
+            f"(từ {m.group(3)} điểm trở lên); mức học bổng bằng 100% mức học phí từng tháng tương ứng"
+        ),
+    ),
+    (
+        re.compile(
+            r"lớn hơn hoặc bằng\s*(15)\s*tín chỉ.{0,80}?năm thứ 2 đến năm thứ 4.{0,60}?(12)\s*tín chỉ.{0,60}?năm thứ nhất",
+            _I,
+        ),
+        "Điều kiện về số tín chỉ đăng ký trong học kỳ để xét học bổng khuyến khích học tập",
+        lambda m: (
+            f"Tối thiểu {m.group(1)} tín chỉ/học kỳ đối với sinh viên năm 2 đến năm 4 và tối thiểu {m.group(2)} tín chỉ/học kỳ "
+            f"đối với sinh viên năm thứ nhất (không tính học trả nợ, cải thiện điểm, GDTC, GDQP); mọi học phần đạt từ 4,5/10 trở lên"
+        ),
     ),
 ]
 

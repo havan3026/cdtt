@@ -22,7 +22,7 @@ from quycheneu.agent.system2 import cited_refs
 from quycheneu.config import Settings
 from quycheneu.decision import DecisionEngine, match_fact
 from quycheneu.decision.grounding import Grounder
-from quycheneu.decision.text import norm_set, overlap_f1
+from quycheneu.decision.text import norm_set, normalize_student_query, overlap_f1
 from quycheneu.guardrails import IDK, GroundingResult, check_input, check_pii, ground_answer
 from quycheneu.guardrails.pii import redact
 from quycheneu.llm.base import Reasoner
@@ -139,21 +139,23 @@ class Orchestrator:
         `candidate.confidence >= tau`, so one probe per question covers every threshold.
         """
         tracer = Tracer()
-        route = self.engine.route(question)
-        return self._fast_path(question, route.label, route.probability, tracer, tau=0.0)
+        clean_q = normalize_student_query(question)
+        route = self.engine.route(clean_q)
+        return self._fast_path(clean_q, route.label, route.probability, tracer, tau=0.0)
 
     def _handle(self, question: str, mode: Mode, guardrails: bool, tracer: Tracer, tau: float,
                 memory: ConversationMemory | None = None,
                 session_id: str | None = None) -> Answer:
         agent = self._agent(guardrails)
+        clean_q = normalize_student_query(question)
         if mode == "plain":
-            mem_res = memory.resolve(question) if memory is not None else None
-            effective_q = mem_res.resolved if mem_res else question
+            mem_res = memory.resolve(clean_q) if memory is not None else None
+            effective_q = mem_res.resolved if mem_res else clean_q
             history_ctx = mem_res.context_summary if mem_res else ""
             draft = agent.plain_rag(effective_q, tracer, history=history_ctx, session_id=session_id)
             ans = Answer(
                 text=draft.text, citations=draft.citations, path="PLAIN",
-                resolved_question=effective_q if (mem_res and mem_res.is_followup and effective_q != question) else None,
+                resolved_question=effective_q if (mem_res and mem_res.is_followup and effective_q != clean_q) else None,
             )
             if memory is not None:
                 memory.record(question, effective_q, ans)
@@ -163,18 +165,26 @@ class Orchestrator:
         if guardrails:
             with tracer.span("s1.guard.input") as s:
                 v = check_input(question, self.engine)
+                if v.passed and clean_q != question:
+                    v_norm = check_input(clean_q, self.engine)
+                    if not v_norm.passed:
+                        v = v_norm
                 verdicts.append(v)
                 s["detail"] = f"{v.detail} (p_injection={v.score:.2f})"
             if not v.passed:
                 return Answer(text=BLOCKED_TEXT, path="BLOCKED", guard_verdicts=verdicts)
 
+        if clean_q != question:
+            with tracer.span("s1.normalize") as s:
+                s["detail"] = f"{question!r} → {clean_q!r}"
+
         mem_res = None
-        effective_q = question
+        effective_q = clean_q
         history_ctx = ""
         active_cohort = None
         if memory is not None:
             with tracer.span("s1.memory") as s:
-                mem_res = memory.resolve(question)
+                mem_res = memory.resolve(clean_q)
                 s["detail"] = mem_res.detail
             effective_q = mem_res.resolved
             history_ctx = mem_res.context_summary
@@ -195,7 +205,7 @@ class Orchestrator:
                 intent_label = route.label
                 s["detail"] = f"{route.label} (p={route.probability:.2f})"
 
-        resolved_tag = effective_q if (mem_res and mem_res.is_followup and effective_q != question) else None
+        resolved_tag = effective_q if (mem_res and mem_res.is_followup and effective_q != clean_q) else None
 
         if mode == "ours" and route.probability >= tau:
             fast = self._fast_path(effective_q, intent_label, route.probability, tracer, tau,
@@ -209,7 +219,9 @@ class Orchestrator:
                 fast.guard_verdicts = verdicts + fast.guard_verdicts
                 fast.resolved_question = resolved_tag
                 if fast.intent == "fact_lookup":
-                    fast.version_note = self._build_version_note(effective_q, active_cohort, memory, fast.text)
+                    fast.version_note = self._build_version_note(
+                        effective_q, active_cohort, memory, fast.text, citations=fast.citations
+                    )
                 if memory is not None:
                     memory.record(question, effective_q, fast)
                 return fast
@@ -244,7 +256,7 @@ class Orchestrator:
                 verdicts.append(p)
                 s["detail"] = p.detail
 
-        version_note = self._build_version_note(effective_q, active_cohort, memory, text)
+        version_note = self._build_version_note(effective_q, active_cohort, memory, text, citations=citations)
 
         ans = Answer(text=text, citations=citations, path="S2", intent=intent_label,
                      confidence=route.probability, guard_verdicts=verdicts,
@@ -254,7 +266,8 @@ class Orchestrator:
         return ans
 
     def _build_version_note(self, effective_q: str, active_cohort: int | None,
-                            memory: ConversationMemory | None, text: str) -> str | None:
+                            memory: ConversationMemory | None, text: str,
+                            citations: list[str] | None = None) -> str | None:
         if memory is None or active_cohort is not None or text == IDK:
             return None
         from quycheneu.versioning import detect_cohorts, detect_explicit_doc_or_year
@@ -262,7 +275,7 @@ class Orchestrator:
         doc_num, yr = detect_explicit_doc_or_year(effective_q)
         if detect_cohorts(effective_q) or doc_num or yr:
             return None
-        variants = self.db.detect_cohort_conflict(effective_q)
+        variants = self.db.detect_cohort_conflict(effective_q, citations=citations)
         if not variants:
             return None
         return (
@@ -273,10 +286,98 @@ class Orchestrator:
         )
 
     # ---- System 1 fast path ----------------------------------------------------------------
+    def _match_official_contact(self, question: str, p_route: float, tau: float) -> Answer | None:
+        """Tra cứu trực tiếp Danh mục liên hệ công vụ chính thức (`official_contacts.json`) ở System 1."""
+        q_low = question.lower()
+        contact_cue = re.search(
+            r"\b(?:thông tin liên hệ|thông tin liên lạc|liên hệ|liên lạc|email|mail|điện thoại|số máy|sđt|hotline|tổng đài|địa chỉ|website)\b",
+            q_low,
+        )
+        if not contact_cue:
+            return None
+        # Nếu câu hỏi hỏi về chuyên viên/giảng viên cụ thể hoặc PII cá nhân, để System 2 tra văn bản quy trình & G3 lọc
+        if re.search(
+            r"\b(?:chuyên viên|giảng viên|cá nhân|di động|riêng|bảo lưu|hoãn thi|chuyển trường|chuyển ngành|thôi học)\b",
+            q_low,
+        ):
+            return None
+
+        from quycheneu.guardrails.pii import load_official_contacts
+
+        contacts = load_official_contacts()
+        if not contacts:
+            return None
+
+        q_clean = self._strip_accents(q_low)
+        noise = frozenset({
+            "thong", "tin", "lien", "he", "lac", "email", "mail", "dia", "chi", "so", "dien", "thoai",
+            "sdt", "hotline", "tong", "dai", "may", "website", "cua", "cho", "toi", "minh", "em", "xin",
+            "hoi", "biet", "dai", "hoc", "kinh", "te", "quoc", "dan", "neu", "truong", "la", "gi", "nao", "phong", "vien",
+        })
+        q_toks = {t for t in norm_set(q_clean) if t not in noise}
+        if not q_toks:
+            return None
+
+        # Tách từ khóa nhận diện nhanh viết tắt phổ biến của từng đơn vị
+        unit_aliases: list[tuple[str, tuple[str, ...]]] = [
+            ("quan ly dao tao", ("qldt", "quan ly dao tao", "tuyen sinh")),
+            ("cong tac chinh tri", ("ctsv", "ctctqlsv", "cong tac sinh vien", "quan ly sinh vien", "cong tac chinh tri")),
+            ("tien tien", ("aep", "tien tien", "chat luong cao", "pohe")),
+            ("dao tao tu xa", ("dttx", "tu xa")),
+            ("sau dai hoc", ("sdh", "sau dai hoc", "thac si", "tien si")),
+            ("khao thi", ("khao thi", "dam bao chat luong")),
+            ("tai chinh", ("tckt", "tai chinh", "ke toan", "hoc phi")),
+            ("thanh tra", ("thanh tra", "phap che")),
+            ("bo giao duc", ("bo giao duc", "bgddt", "moet", "vu giao duc dai hoc")),
+        ]
+
+        best_score = 0.0
+        best_contact = None
+        for c in contacts:
+            u_clean = self._strip_accents(c.unit.lower())
+            u_toks = {t for t in norm_set(u_clean) if t not in noise}
+            score = overlap_f1(q_toks, u_toks)
+            if q_toks and u_toks:
+                common = len(q_toks & u_toks)
+                if common >= 2:
+                    score = max(score, 0.85 * (common / len(u_toks)) + 0.15 * score)
+            for key_phrase, aliases in unit_aliases:
+                if key_phrase in u_clean and any(re.search(rf"\b{re.escape(a)}\b", q_clean) for a in aliases):
+                    score = max(score, 0.96)
+            if score > best_score:
+                best_score = score
+                best_contact = c
+
+        if best_contact is None or best_score < 0.55:
+            return None
+        p = min(1.0, max(p_route, 0.85) * min(1.0, best_score * 1.1))
+        if p < tau:
+            return None
+
+        lines = [f"Thông tin liên hệ công vụ chính thức — {best_contact.unit}:"]
+        if best_contact.emails:
+            lines.append(f"• Email: {', '.join(best_contact.emails)}")
+        if best_contact.phones:
+            lines.append(f"• Điện thoại / Hotline: {', '.join(best_contact.phones)}")
+        if best_contact.website:
+            lines.append(f"• Website: {best_contact.website}")
+        if best_contact.address:
+            lines.append(f"• Địa chỉ: {best_contact.address}")
+        src = best_contact.source or "official_contacts.json"
+        cite = [f"Danh mục liên hệ công vụ chính thức ({src})"]
+        return Answer(text="\n".join(lines), citations=cite, path="S1", intent="fact_lookup", confidence=p)
+
     def _fast_path(self, question: str, intent: str, p_route: float, tracer: Tracer,
                    tau: float, *, session_id: str | None = None,
                    cohort: int | None = None) -> Answer | None:
         if intent == "fact_lookup":
+            # Ưu tiên tra cứu trực tiếp Danh mục liên hệ công vụ chính thức (official_contacts.json)
+            contact_ans = self._match_official_contact(question, p_route, tau)
+            if contact_ans is not None:
+                with tracer.span("s1.contacts_lookup") as s:
+                    s["detail"] = f"matched official contact → p={contact_ans.confidence:.2f}"
+                return contact_ans
+
             # Khi hỏi khóa cũ (< K63) hoặc so sánh nhiều khóa, chuyển sang System 2 để lọc đúng phiên bản văn bản
             from quycheneu.versioning import detect_cohorts
 

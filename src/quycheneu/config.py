@@ -1,4 +1,4 @@
-"""Settings, read from environment variables (prefix QUYCHENEU_) with safe local defaults."""
+"""Settings, read from `.env` and environment variables (prefix QUYCHENEU_) with safe local defaults."""
 
 from __future__ import annotations
 
@@ -6,14 +6,64 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ENV_FILE = REPO_ROOT / ".env"
+
+
+def load_dotenv(path: Path | None = None, *, override: bool = False) -> None:
+    """Load simple KEY=VALUE lines from `.env` into `os.environ`."""
+    target = path or ENV_FILE
+    if not target.exists():
+        return
+    try:
+        for raw in target.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if not key:
+                continue
+            if override or key not in os.environ:
+                os.environ[key] = val
+    except OSError:
+        pass
+
+
+def save_env_updates(updates: dict[str, str], path: Path | None = None) -> Path:
+    """Persist `KEY=VALUE` changes directly into `.env` and synchronize `os.environ`."""
+    target = path or ENV_FILE
+    lines = target.read_text(encoding="utf-8").splitlines() if target.exists() else []
+    remaining = dict(updates)
+    out: list[str] = []
+    for raw in lines:
+        stripped = raw.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k = stripped.split("=", 1)[0].strip()
+            if k in remaining:
+                v = remaining.pop(k)
+                out.append(f"{k}={v}")
+                os.environ[k] = v
+                continue
+        out.append(raw)
+    for k, v in remaining.items():
+        out.append(f"{k}={v}")
+        os.environ[k] = v
+    target.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
+    return target
+
+
+load_dotenv()
+
 
 def _env(name: str, default: str) -> str:
     return os.environ.get(f"QUYCHENEU_{name}", default)
 
 
-HOME = Path(__file__).resolve().parents[2] / ".quycheneu"  # where your data lives by default
-DEMO_DIR = HOME / "demo"                # the fictional demo student
-DEMO_PASSPHRASE = "demo"                # demo data is fictional, so a fixed passphrase is fine
+HOME = REPO_ROOT / ".quycheneu"  # where your data lives by default
+DEMO_DIR = HOME / "demo"         # the NEU demo regulation corpus
+DEMO_PASSPHRASE = "demo"         # demo data is public regulations, so a fixed passphrase is fine
 
 
 @dataclass
@@ -40,11 +90,15 @@ class Settings:
     top_k: int = field(default_factory=lambda: int(_env("TOP_K", "5")))
     max_agent_steps: int = field(default_factory=lambda: int(_env("MAX_AGENT_STEPS", "2")))
     memory_turns: int = field(default_factory=lambda: int(_env("MEMORY_TURNS", "5")))
-    # System-2 tools chosen by System 1 per intent . False = search only (+ graph for 'connect').
+    # System-2 tools chosen by System 1 per intent. False = search only (+ graph for 'connect').
     agent_tools: bool = field(default_factory=lambda: _env("AGENT_TOOLS", "1") not in ("0", "false", "no"))
     # Passphrase that unlocks the encrypted vault. Never commit it.
     passphrase: str | None = field(default_factory=lambda: os.environ.get("QUYCHENEU_PASSPHRASE"))
     tracing: str = field(default_factory=lambda: _env("TRACING", "off"))  # "off" | "phoenix"
+    # Allow official institutional work emails (@neu.edu.vn, @moet.gov.vn) inside public regulations
+    allow_work_emails: bool = field(default_factory=lambda: _env("ALLOW_WORK_EMAILS", "1") not in ("0", "false", "no"))
+    # Admin portal password for the web dashboard (override via QUYCHENEU_ADMIN_PASSWORD in .env)
+    admin_password: str = field(default_factory=lambda: _env("ADMIN_PASSWORD", "admin123"))
 
     @property
     def db_path(self) -> Path:

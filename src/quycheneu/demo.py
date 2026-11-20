@@ -35,11 +35,16 @@ def load_manifest(dataset_dir: Path, app: App) -> list[IngestResult]:
                 entries.append({"path": rel, "kind": kind, "course": "Quy chế" if kind == "library" else None})
                 seen.add(rel)
 
-    return [
+    results = [
         ingest_file(dataset_dir / entry["path"], app.db, app.vault, course=entry.get("course"),
-                    semester=entry.get("semester"), kind=entry.get("kind"))
+                    semester=entry.get("semester"), kind=entry.get("kind"), rebuild_graph=False)
         for entry in entries
     ]
+    if any(not r.duplicate for r in results):
+        from quycheneu.graph import KnowledgeGraph
+
+        KnowledgeGraph(app.db).rebuild()
+    return results
 
 
 def register_in_manifest(src_file: Path, dataset_dir: Path, *, course: str | None = None,
@@ -68,3 +73,25 @@ def register_in_manifest(src_file: Path, dataset_dir: Path, *, course: str | Non
         manifest.setdefault("files", []).append(entry)
         manifest_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return dest_file
+
+
+def unregister_from_manifest(filename: str, dataset_dir: Path, *, kind: str = "library") -> bool:
+    """Xóa file khỏi `demo_docs/library` (hoặc `personal`) và gỡ khỏi `manifest.json`."""
+    dest_file = dataset_dir / kind / filename
+    removed = False
+    if dest_file.exists():
+        dest_file.unlink()
+        removed = True
+    rel = f"{kind}/{filename}"
+    manifest_file = dataset_dir / "manifest.json"
+    if manifest_file.exists():
+        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        before = len(manifest.get("files", []))
+        manifest["files"] = [
+            e for e in manifest.get("files", [])
+            if e.get("path", "").replace("\\", "/") != rel and Path(e.get("path", "")).name != filename
+        ]
+        if len(manifest["files"]) != before:
+            manifest_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            removed = True
+    return removed

@@ -55,11 +55,13 @@ python -m venv .venv
 pip install -e ".[ui,docx]"
 ```
 
-**3. Khởi chạy giao diện Web với bộ 42 văn bản Quy chế NEU**
+**3. Khởi chạy Cổng Web Học vụ NEU (Sinh viên + Quản trị viên) với bộ 76 văn bản**
 ```powershell
-quycheneu ui --demo
+quycheneu web --demo
 ```
-Trình duyệt sẽ mở giao diện chat tại **http://localhost:8000**. (Nhấn **Ctrl+C** trong terminal để dừng. Nếu chạy `quycheneu ui` khi thư mục `data` chưa có tài liệu riêng, hệ thống tự động nạp sẵn bộ 42 văn bản quy chế NEU).
+Trình duyệt sẽ mở cổng web đầy đủ tại **http://localhost:8000** (Sinh viên hỏi đáp + xem [Hướng dẫn sử dụng](docs/USER_GUIDE.md); Quản trị viên nhấn **🔐 Quản trị viên** góc trên phải, mật khẩu mặc định `admin123` — đổi qua `QUYCHENEU_ADMIN_PASSWORD` trong `.env` — để tải tài liệu, xem lịch sử câu hỏi/Traces, chạy Evals và cấu hình Guardrails; mọi thay đổi đồng bộ thẳng vào mã nguồn/repo).
+
+*(Hoặc mở giao diện chat Chainlit đơn giản: `quycheneu ui --demo`. Nhấn **Ctrl+C** trong terminal để dừng.)*
 
 ---
 
@@ -231,7 +233,8 @@ flowchart TD
 
 | Lệnh | Chức năng |
 |---|---|
-| `quycheneu ui [--demo]` | Mở giao diện web chat Học vụ NEU tại `http://localhost:8000` |
+| `quycheneu web [--demo]` | Mở Cổng Web Học vụ NEU đầy đủ (Sinh viên: Hỏi đáp + Hướng dẫn; Admin: Tài liệu, Traces, Evals, Guardrails) |
+| `quycheneu ui [--demo]` | Mở giao diện web chat Chainlit Học vụ NEU tại `http://localhost:8000` |
 | `quycheneu add <đường_dẫn>` | Nạp file/thư mục tài liệu (`--course`, `--semester`, `--kind`, `--session`) |
 | `quycheneu ask "<câu_hỏi>" [--trace]` | Hỏi từ terminal (tự giữ ngữ cảnh theo `--session`; dùng `--no-memory` để hỏi độc lập) |
 | `quycheneu docs [--all]` | Xem danh sách 42 văn bản kèm số hiệu, khóa áp dụng, ngày hiệu lực, trạng thái & quan hệ sửa đổi |

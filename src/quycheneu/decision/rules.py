@@ -28,6 +28,8 @@ ROUTE_PATTERNS: dict[str, list[tuple[re.Pattern[str], float]]] = {
         (re.compile(r"\b(bao nhiêu|khi nào|mấy|ngày nào|năm nào|số mấy|bao lâu|ở mức nào|bậc nào|"
                     r"trong khoảng nào|khoảng nào|điểm chữ nào|chữ gì|ký hiệu nào|ký hiệu gì|"
                     r"chứng chỉ[^?]*nào|hành vi nào)\b", _I), 2.5),
+        (re.compile(r"\b(thông tin liên hệ|thông tin liên lạc|liên hệ|liên lạc|địa chỉ email|email|mail|"
+                    r"số điện thoại|số máy|sđt|hotline|tổng đài|địa chỉ phòng|website phòng|website viện)\b", _I), 2.5),
         (re.compile(r"^\s*(when|which date|how many|where is|what(?:'s| is| was| are) my)\b", _I), 1.5),
         (re.compile(r"\b(exam|date|cgpa|sgpa|marks?|grade|deadline|expiry|expires?|expire|issued|"
                     r"roll number|score|result|hall)\b", _I), 1.5),
@@ -49,7 +51,7 @@ ROUTE_PATTERNS: dict[str, list[tuple[re.Pattern[str], float]]] = {
     ],
     "explain": [
         (re.compile(r"\b(giải thích|trình bày|nêu rõ|như thế nào|thế nào|trường hợp nào|gồm những gì|"
-                    r"điều kiện|căn cứ nào)\b", _I), 2.0),
+                    r"điều kiện|căn cứ nào|làm sao|làm gì\s+(?:để|mới)|cần\s+(?:gì|những gì)\s+(?:để|mới))\b", _I), 2.0),
         (re.compile(r"^\s*(explain|describe|define|summari[sz]e|what (?:is|are) (?!my\b)|how (?:does|do)|why)",
                     _I), 2.0),
         (re.compile(r"\b(concept|algorithm|meaning of)\b", _I), 0.5),

@@ -34,7 +34,8 @@ class IngestResult:
 
 def ingest_file(path: Path, db: Database, vault: Vault, *, course: str | None = None,
                 semester: int | None = None, kind: str | None = None,
-                session_id: str | None = None, title: str | None = None) -> IngestResult:
+                session_id: str | None = None, title: str | None = None,
+                rebuild_graph: bool = True) -> IngestResult:
     """Ingest a document into two distinct tiers:
 
     - kind='library' (Admin regulation documents): public, not encrypted into Vault; official unit contacts
@@ -71,8 +72,8 @@ def ingest_file(path: Path, db: Database, vault: Vault, *, course: str | None = 
         # Dùng khóa theo lookup_hash để 2 phiên tải cùng 1 file không ghi đè hoặc xóa nhầm file Vault của nhau
         vault_key = hashlib.sha256(lookup_hash.encode("utf-8")).hexdigest()[:20]
         vault_file = vault.put(vault_key, raw)
-    # Redact private PII from chunks while preserving official unit contacts (OFFICIAL_CONTACTS)
-    pages = [(p, redact(t)) for p, t in pages]
+    # Redact private PII from chunks while preserving official unit/work contacts in public regulations
+    pages = [(p, redact(t, strict_personal=(kind == "personal"))) for p, t in pages]
 
     stored_path = (f"{doc_title}{path.suffix}" if title else path.name) if sensitive else str(path.resolve())
     version_kwargs: dict = {}
@@ -102,7 +103,7 @@ def ingest_file(path: Path, db: Database, vault: Vault, *, course: str | None = 
     facts = extract_facts(pages, kind=kind, validity_status=v_status)
     db.add_facts(doc_id, facts)
     # Chỉ cập nhật Knowledge Graph dùng chung cho tài liệu không gắn phiên để tránh rò rỉ giữa các phiên
-    if eff_session is None:
+    if eff_session is None and rebuild_graph:
         KnowledgeGraph(db).rebuild()
     db.audit("ingest", f"{doc_title} type={doc_type} kind={kind} sensitive={sensitive} "
                        f"session={eff_session or 'global'} chunks={len(chunks)}")

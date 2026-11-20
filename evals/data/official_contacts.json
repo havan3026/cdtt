@@ -1,11 +1,11 @@
 [
   {
     "unit": "Phòng Quản lý Đào tạo (Đại học Kinh tế Quốc dân - NEU)",
-    "emails": ["qldt@neu.edu.vn", "daotao@neu.edu.vn", "tuyensinh@neu.edu.vn", "tuyensinhchinhquy@neu.edu.vn", "tuyensinhchinhsuy@neu.edu.vn"],
-    "phones": ["(024) 36280280", "02436280280"],
+    "emails": ["qldt@neu.edu.vn", "daotao@neu.edu.vn", "tuyensinh@neu.edu.vn", "tuyensinhchinhquy@neu.edu.vn", "tuyensinhchinhsuy@neu.edu.vn", "xtkh@neu.edu.vn"],
+    "phones": ["(024) 36280280", "02436280280", "0888.128.558", "0886.193.399"],
     "website": "https://daotao.neu.edu.vn",
     "address": "Tầng 2, Tòa nhà A1, 207 Giải Phóng, Hai Bà Trưng, Hà Nội",
-    "source": "Cổng thông tin Phòng Quản lý Đào tạo NEU & Đề án tuyển sinh ĐHCQ",
+    "source": "Cổng thông tin Phòng Quản lý Đào tạo NEU & Đề án tuyển sinh ĐHCQ 2025",
     "updated_at": "2025-06-03"
   },
   {
@@ -37,11 +37,11 @@
   },
   {
     "unit": "Viện Đào tạo Sau đại học (NEU)",
-    "emails": ["sdh@neu.edu.vn"],
+    "emails": ["sdh@neu.edu.vn", "baoveluanvan@neu.edu.vn"],
     "phones": ["(024) 36280280"],
     "website": "https://sdh.neu.edu.vn",
     "address": "Tòa nhà A1, 207 Giải Phóng, Hai Bà Trưng, Hà Nội",
-    "source": "Cổng thông tin Đào tạo Sau đại học NEU",
+    "source": "Cổng thông tin Đào tạo Sau đại học NEU & QĐ 646/QĐ-ĐHKTQD",
     "updated_at": "2025-06-03"
   },
   {

@@ -23,7 +23,18 @@ from quycheneu.observability import Tracer
 from quycheneu.storage import Database
 from quycheneu.types import Chunk, Fact, GuardVerdict
 
-_CITE = re.compile(r"\[(\d+)\]")
+_CITE_GROUP = re.compile(r"\[(?:(?:nguồn|source)\s*)?(\d+(?:\s*[,;]\s*\d+)*)\]", re.IGNORECASE)
+_NUM_TOKEN = re.compile(r"\d+(?:[.,]\d+)?")
+_ABSTENTION_PHRASES = (
+    "i don't know",
+    "don't know based on",
+    "không thể xác định",
+    "không tìm thấy thông tin",
+    "không có thông tin",
+    "không đề cập",
+    "không đủ căn cứ",
+    "không biết",
+)
 MULTI_QUERY_INTENTS = {"compare", "exam_prep", "connect", "other"}
 
 # System 1 chooses the tools from the intent (no LLM tool-calling: cheaper and predictable on small
@@ -57,11 +68,26 @@ def detect_course(question: str, courses: list[str]) -> str | None:
     return None
 
 
-def top_facts(question: str, facts: list[Fact], n: int = 3) -> list[Fact]:
-    """Facts most related to the question (excluding conflicting numbers), as evidence for System 2."""
+def top_facts(question: str, facts: list[Fact], n: int = 3, min_score: float = 0.30) -> list[Fact]:
+    """Facts strongly related to the question (excluding conflicting domains/ranks), as evidence for System 2."""
     q = norm_set(question, drop_generic=True)
-    scored = [(fact_score(q, f.attribute), f) for f in facts if not qualifiers_conflict(question, f.attribute)]
-    return [f for score, f in sorted(scored, key=lambda x: -x[0]) if score > 0][:n]
+    scored = [
+        (fact_score(q, f.attribute), 1 if f.validity_status == "active" else 0, f)
+        for f in facts
+        if not qualifiers_conflict(question, f.attribute)
+    ]
+    out: list[Fact] = []
+    seen_attrs: set[str] = set()
+    for score, _, f in sorted(scored, key=lambda x: (-x[0], -x[1])):
+        if score < min_score:
+            break
+        if f.attribute in seen_attrs:
+            continue
+        seen_attrs.add(f.attribute)
+        out.append(f)
+        if len(out) >= n:
+            break
+    return out
 
 
 def best_document(question: str, documents) -> dict | None:
@@ -75,12 +101,74 @@ def _scope(filters: dict) -> str:
     return ", ".join(f"{name}={value}" for name, value in filters.items()) or "all documents"
 
 
-def cited_refs(text: str, chunks: list[Chunk]) -> list[str]:
+def _is_abstention(text: str) -> bool:
+    low = text.strip().lower()
+    if not low:
+        return True
+    return any(p in low for p in _ABSTENTION_PHRASES)
+
+
+def _norm_nums(text: str) -> set[str]:
+    out: set[str] = set()
+    for n in _NUM_TOKEN.findall(text):
+        n_norm = n.replace(",", ".")
+        out.add(n_norm if "." in n_norm else (n_norm.lstrip("0") or "0"))
+    return out
+
+
+def cited_refs(text: str, chunks: list[Chunk], *, max_fallback: int = 3) -> list[str]:
+    """Return cited source refs `[doc p.X]` from explicit `[1]` tags, or infer the supporting
+    retrieved chunks when a small local LLM answers faithfully in prose without `[n]` markers.
+    Abstention / IDK answers always return `[]`.
+    """
+    if not chunks or _is_abstention(text):
+        return []
+
     refs: list[str] = []
-    for n in _CITE.findall(text):
-        i = int(n) - 1
-        if 0 <= i < len(chunks) and chunks[i].ref not in refs:
-            refs.append(chunks[i].ref)
+    for group in _CITE_GROUP.findall(text):
+        for n in re.findall(r"\d+", group):
+            i = int(n) - 1
+            if 0 <= i < len(chunks) and chunks[i].ref not in refs:
+                refs.append(chunks[i].ref)
+    if refs:
+        return refs
+
+    # Fallback: small local LLMs (e.g. qwen2.5:3b) often omit `[1]` or cite prose like
+    # "(Quy chế 110, Điều 8)". Match the grounded answer against the retrieved chunks so
+    # students always see the exact source document and page number.
+    ans_toks = norm_set(text, drop_generic=True)
+    ans_nums = _norm_nums(text)
+    scored: list[tuple[float, int, Chunk]] = []
+    for idx, ch in enumerate(chunks):
+        ch_toks = norm_set(ch.text, drop_generic=True)
+        title_toks = norm_set(ch.doc_title.replace("_", " "), drop_generic=True)
+        all_ch_toks = ch_toks | title_toks
+        overlap = len(ans_toks & all_ch_toks)
+        cov = overlap / max(1, len(ans_toks))
+        ch_nums = _norm_nums(f"{ch.doc_title} {ch.text}")
+        # Significant numbers (decimals or >= 2 digits, e.g. 3.20, 3.59, 110, 712, 15) strongly anchor the source
+        sig_nums = {n for n in ans_nums if "." in n or len(n) >= 2}
+        num_hits = len(sig_nums & ch_nums)
+        # Doc number mentioned in answer matching chunk title (e.g. "Quy chế 110" -> QD_110)
+        title_nums = {n for n in _norm_nums(ch.doc_title) if len(n) >= 2}
+        title_num_hits = len(sig_nums & title_nums)
+        score = cov + 0.12 * num_hits + 0.35 * title_num_hits
+        if overlap > 0 or num_hits > 0 or title_num_hits > 0:
+            scored.append((score, -idx, ch))
+
+    if not scored:
+        return [chunks[0].ref]
+
+    scored.sort(key=lambda x: (-x[0], -x[1]))
+    best_score = scored[0][0]
+    cutoff = best_score * 0.55
+    for score, _, ch in scored:
+        if score < cutoff and refs:
+            break
+        if ch.ref not in refs:
+            refs.append(ch.ref)
+            if len(refs) >= max_fallback:
+                break
     return refs
 
 

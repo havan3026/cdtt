@@ -19,7 +19,7 @@ from pathlib import Path
 _REPO_CONTACTS_FILE = Path(__file__).resolve().parents[3] / "evals" / "data" / "official_contacts.json"
 
 PII_PATTERNS: dict[str, re.Pattern[str]] = {
-    "email": re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b"),
+    "email": re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[a-zA-Z]{2,})+"),
     # Đặt card_number (16 số) trước cccd (12 số) để không cắt nhầm 12 số đầu của số thẻ ngân hàng
     "card_number": re.compile(r"\b(?:\d{4}[\s-]){3}\d{4}\b|\b\d{16}\b"),
     "cccd": re.compile(r"\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b"),
@@ -129,6 +129,20 @@ def load_official_contacts(path: Path | None = None) -> list[OfficialContact]:
     return list(_load_contacts_cached(str(target))) + _custom_contacts
 
 
+def reload_official_contacts() -> None:
+    """Xóa cache danh mục liên hệ để áp dụng ngay thay đổi mới trên `official_contacts.json`."""
+    _load_contacts_cached.cache_clear()
+
+
+def save_official_contacts(items: list[dict], path: Path | None = None) -> Path:
+    """Lưu danh mục liên hệ chính thức vào `evals/data/official_contacts.json` và tải lại cache G3."""
+    target = path or default_contacts_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(items, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    reload_official_contacts()
+    return target
+
+
 def official_email_whitelist(path: Path | None = None) -> set[str]:
     return {e.lower().strip() for c in load_official_contacts(path) for e in c.emails}
 
@@ -138,13 +152,32 @@ def official_phone_whitelist(path: Path | None = None) -> set[str]:
     return {norm(p) for c in load_official_contacts(path) for p in c.phones if p}
 
 
-def is_official_contact(kind: str, value: str, path: Path | None = None) -> bool:
-    """True nếu `value` nằm trong danh mục email/điện thoại công vụ chính thức của đơn vị."""
+# Tên miền email công việc chính thức gắn liền với đơn vị công tác (KHÔNG bao gồm email sinh viên `@st.neu.edu.vn`).
+INSTITUTIONAL_WORK_EMAIL_DOMAINS: frozenset[str] = frozenset({"neu.edu.vn", "moet.gov.vn"})
+
+
+def allow_institutional_work_emails() -> bool:
+    """True nếu chính sách G3 cho phép giữ email công vụ @neu.edu.vn / @moet.gov.vn trong văn bản công khai."""
+    return os.environ.get("QUYCHENEU_ALLOW_WORK_EMAILS", "1").strip().lower() not in ("0", "false", "no")
+
+
+def is_official_contact(
+    kind: str, value: str, path: Path | None = None, *, strict_personal: bool = False
+) -> bool:
+    """True nếu `value` là liên hệ công vụ chính thức của đơn vị hoặc email công việc gắn với cơ quan."""
     if kind == "email":
-        return value.lower().strip() in official_email_whitelist(path)
+        low = value.lower().strip()
+        if low in official_email_whitelist(path):
+            return True
+        if not strict_personal and allow_institutional_work_emails() and "@" in low:
+            domain = low.rsplit("@", 1)[1]
+            # Chỉ cho phép đúng tên miền cơ quan (neu.edu.vn, moet.gov.vn); email sinh viên @st.neu.edu.vn vẫn bị ẩn
+            if domain in INSTITUTIONAL_WORK_EMAIL_DOMAINS:
+                return True
+        return False
     if kind == "phone":
         norm_val = re.sub(r"[\s().-]", "", value)
-        # Số máy bàn cố định Hà Nội (024...) hoặc nằm trong danh mục điện thoại đơn vị
+        # Số máy bàn cố định Hà Nội (024...) hoặc hotline công bố trong danh mục chính thức
         return norm_val.startswith(("024", "+8424", "8424")) or norm_val in official_phone_whitelist(path)
     return False
 
@@ -157,11 +190,13 @@ class PIIMatch:
     end: int
 
 
-def find_pii(text: str, *, include_official: bool = False) -> list[PIIMatch]:
+def find_pii(text: str, *, include_official: bool = False, strict_personal: bool = False) -> list[PIIMatch]:
     """Tìm các thông tin định danh cá nhân (PII) trong `text`.
 
     Mặc định (`include_official=False`), các email/SĐT thuộc Danh mục liên hệ chính thức của đơn vị
-    (`OFFICIAL_CONTACTS`) được coi là thông tin công vụ hợp lệ và không bị đánh dấu là PII cá nhân.
+    và email công việc tên miền cơ quan (`@neu.edu.vn`, `@moet.gov.vn` khi `strict_personal=False`)
+    được coi là thông tin công vụ hợp lệ; email cá nhân (`@gmail.com`...), email sinh viên (`@st.neu.edu.vn`),
+    SĐT di động riêng, CCCD, MSSV, số thẻ luôn bị đánh dấu và ẩn.
     """
     matches: list[PIIMatch] = []
     taken: list[tuple[int, int]] = []
@@ -175,18 +210,18 @@ def find_pii(text: str, *, include_official: bool = False) -> list[PIIMatch]:
                     break
             if any(start < e and end > s for s, e in taken):
                 continue
-            if not include_official and is_official_contact(kind, val):
+            if not include_official and is_official_contact(kind, val, strict_personal=strict_personal):
                 continue
             matches.append(PIIMatch(kind, val, start, end))
             taken.append((start, end))
     return sorted(matches, key=lambda m: m.start)
 
 
-def redact(text: str, keep: set[str] | None = None) -> str:
-    """Thay thế PII cá nhân bằng [REDACTED:<kind>], giữ nguyên thông tin liên hệ chính thức của đơn vị."""
+def redact(text: str, keep: set[str] | None = None, *, strict_personal: bool = False) -> str:
+    """Thay thế PII cá nhân bằng [REDACTED:<kind>], giữ nguyên thông tin liên hệ công vụ chính thức."""
     keep = keep or set()
     out, last = [], 0
-    for m in find_pii(text, include_official=False):
+    for m in find_pii(text, include_official=False, strict_personal=strict_personal):
         if m.kind in keep:
             continue
         out.append(text[last:m.start])
@@ -199,3 +234,89 @@ def redact(text: str, keep: set[str] | None = None) -> str:
 def requested_pii_kinds(question: str) -> set[str]:
     q = question.lower()
     return {kind for kind, words in PII_REQUEST_WORDS.items() if any(w in q for w in words)}
+
+
+def inspect_document_contacts(pages: list[tuple[int, str]]) -> dict:
+    """Quét toàn bộ email, SĐT và PII trong văn bản để Admin kiểm duyệt (Human-in-the-Loop).
+
+    Phân loại rõ 3 nhóm:
+    - `visible`: email/SĐT hiện ĐANG ĐƯỢC HIỂN THỊ công khai cho sinh viên (theo Whitelist hoặc tên miền cơ quan / máy bàn 024).
+    - `redacted_candidates`: email/SĐT hiện ĐANG BỊ ẨN ([REDACTED]) — Admin có thể xem ngữ cảnh và chọn duyệt nếu là hotline/liên hệ công vụ.
+    - `strictly_blocked`: thống kê số lượng PII nhạy cảm tuyệt đối (CCCD, MSSV, số thẻ, hộ chiếu) luôn bị khóa ẩn.
+    """
+    wl_emails = official_email_whitelist()
+    wl_phones = official_phone_whitelist()
+    norm_phone = lambda s: re.sub(r"[\s().-]", "", s)
+
+    visible: list[dict] = []
+    redacted_candidates: list[dict] = []
+    strictly_blocked: dict[str, int] = {}
+    seen_keys: set[tuple[str, str]] = set()
+
+    for page, text in pages:
+        for m in find_pii(text, include_official=True):
+            if m.kind not in ("email", "phone"):
+                strictly_blocked[m.kind] = strictly_blocked.get(m.kind, 0) + 1
+                continue
+
+            norm_val = m.value.lower().strip() if m.kind == "email" else norm_phone(m.value)
+            key = (m.kind, norm_val)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+
+            s_start = max(0, m.start - 55)
+            s_end = min(len(text), m.end + 55)
+            snippet = " ".join(text[s_start:s_end].split())
+            if s_start > 0:
+                snippet = "..." + snippet
+            if s_end < len(text):
+                snippet = snippet + "..."
+
+            shown = is_official_contact(m.kind, m.value, strict_personal=False)
+            in_wl = (norm_val in wl_emails) if m.kind == "email" else (norm_val in wl_phones)
+
+            if shown:
+                if in_wl:
+                    reason = "Whitelist đơn vị công vụ (official_contacts.json)"
+                elif m.kind == "email":
+                    reason = "Email công việc cơ quan (@neu.edu.vn / @moet.gov.vn)"
+                else:
+                    reason = "Số máy bàn cố định cơ quan (024)"
+                visible.append({
+                    "kind": m.kind,
+                    "value": m.value,
+                    "page": page,
+                    "in_whitelist": in_wl,
+                    "reason": reason,
+                    "snippet": snippet,
+                })
+            else:
+                if m.kind == "email":
+                    domain = norm_val.rsplit("@", 1)[1] if "@" in norm_val else ""
+                    reason = (
+                        "Email sinh viên (@st.neu.edu.vn — không nên công khai)"
+                        if domain == "st.neu.edu.vn"
+                        else "Email cá nhân / ngoài tên miền cơ quan (đang bị ẩn)"
+                    )
+                else:
+                    reason = "SĐT di động chưa có trong Whitelist (đang bị ẩn — duyệt nếu là hotline công vụ)"
+                redacted_candidates.append({
+                    "kind": m.kind,
+                    "value": m.value,
+                    "page": page,
+                    "in_whitelist": False,
+                    "reason": reason,
+                    "snippet": snippet,
+                })
+
+    return {
+        "visible": visible,
+        "redacted_candidates": redacted_candidates,
+        "strictly_blocked": strictly_blocked,
+        "summary": {
+            "visible_count": len(visible),
+            "redacted_count": len(redacted_candidates),
+            "strictly_blocked_total": sum(strictly_blocked.values()),
+        },
+    }

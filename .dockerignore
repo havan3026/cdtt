@@ -1,0 +1,17 @@
+.git/
+.venv/
+venv/
+.quycheneu/
+__pycache__/
+*.pyc
+*.pyo
+*.zip
+.env
+.env.*
+!.env.example
+.pytest_cache/
+.ruff_cache/
+tests/
+experiments/results/
+docs/*.zip
+*.csv

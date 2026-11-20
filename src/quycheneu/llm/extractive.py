@@ -42,6 +42,8 @@ class ExtractiveReasoner:
                 if len(sent) < 8:
                     continue
                 covered = len(q & norm_set(sent)) / len(q)
+                if "email" in q and "@" in sent:
+                    covered = max(covered, 0.55)
                 if covered > 0:
                     scored.append((covered, i, sent))
         scored.sort(key=lambda x: -x[0])

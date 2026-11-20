@@ -1,213 +1,383 @@
 {
-  "description": "Bộ 42 văn bản quy chế & quản lý giáo dục NEU dùng cho demo và đánh giá (quycheneu eval --data evals/data).",
+  "description": "Bộ 76 văn bản quy chế, quy trình học vụ & quản lý giáo dục NEU dùng cho demo và đánh giá (quycheneu eval --data evals/data).",
   "files": [
     {
-      "path": "library/qd712_quy_che_dao_tao_dai_hoc_2025.docx",
+      "path": "library/QD_712_2025_Quy_che_dao_tao_DHKTQD_Phan_1_Trang_1_33.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/qd604_khong_chap_nhan_toefl_home_edition.docx",
+      "path": "library/QD-604_11-6-2024.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/qd317_day_hoc_lecture_seminar.docx",
+      "path": "library/QD_317_QD_DHKTQD_Day_va_hoc_theo_mo_hinh_Lecture_Seminar_2023.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/qd110_quy_che_hoc_bong.docx",
+      "path": "library/QD_110_Quy_che_xet_cap_hoc_bong.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/qd111_quy_che_cong_tac_nguoi_hoc.docx",
+      "path": "library/QD_111_Quy_che_cong_tac_nguoi_hoc.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/qd1786_liem_chinh_hoc_thuat.docx",
+      "path": "library/1786-QD-DHKTQD-12-10-2021-Quy-dinh-ve-Liem-chinh-hoc-thuat.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/qd_quy_dinh_thi_ket_thuc_hoc_phan.docx",
+      "path": "library/Quy_dinh_to_chuc_thi_ket_thuc_hoc_phan_NEU.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/1155. OCR quyche-daotao-daihoc K63 trodi.docx",
+      "path": "library/1155_Quy_che_Dao_tao_Dai_hoc_DHKTQD.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/1212. OCR quyche-daotao-daihoc K54-60.docx",
+      "path": "library/1326-QD-DHKTQD-13-11-2024-Sua-doi-bo-sung-QD-830.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/1326. OCR-QD-DHKTQD-13-11-2024- SUA DOI BO SUNG QD 830.docx",
+      "path": "library/2024_QD1135_Thu_tuc_hanh_chinh_cong_NEU.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/18. OCR bgddt.docx",
+      "path": "library/389-Quyche-Daotao-Daihoc-K61-62.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/2024. OCR_QĐ1355_Thủ tục hành chính công NEU.docx",
+      "path": "library/CV-2457_BGDDT-GDDH_Tuyen-sinh-2025.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/21. OCR bgddt.docx",
+      "path": "library/CV_1211_Cong_bo_Quy_che_Dao_tao_trinh_do_dai_hoc.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/389. OCR quyche-daotao-daihoc K61-62.docx",
+      "path": "library/De_an_dao_tao_tieng_Anh_K63.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/Chỉ thị 41 OCR.docx",
+      "path": "library/De_an_TSDH_nam_2025_NEU.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/CV 1211-03.6.2025-công bố Quy chế Đào tạo trình độ đại học.docx",
+      "path": "library/KH-474_11-3-2025.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/CV-2457.docx",
+      "path": "library/QD 368.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/Công văn-4820-BGDĐT-HSSV.docx",
+      "path": "library/QD-2333-QD-BGDDT_Chuan-CTDT-Moi-truong.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/DeanTA.docx",
+      "path": "library/QD-714-03.6.2025-Quy-dinh-giao-trinh.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/KH số 474.docx",
+      "path": "library/QD_10_14012022-v2.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/Khung CTDT thacsi 2022.docx",
+      "path": "library/QD_1212_QD_DHKTQD_Quy_dinh_dao_tao_tin_chi_2012.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/QD-ban-hanh-quy-che-danh-gia-DRL-2018 (scan).docx",
+      "path": "library/QD_131_Quy_dinh_dao_tao_AEP_Tien_tien_CLC_POHE.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/QD267_ban hành quy trình học vụ Quản lý đào tạo Đại học chính quy.pdf.docx",
+      "path": "library/QD_1645_Danh_muc_CSDL_dung_chung_va_du_lieu_mo_BGDDT.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/QD743 ve De an và Luan van thac si.pdf.docx",
+      "path": "library/QD_1709_Cong_bo_TTHC_noi_bo_BGDDT.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/QD_10_14012022.docx",
+      "path": "library/QD_2081_Cong_nhan_ket_qua_hoc_tap_va_chuyen_doi_tin_chi.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/QUY TRINH to chuc bao ve LVThS truc tuyen.docx",
+      "path": "library/QD_229_Quy_trinh_quan_ly_dao_tao_DHCQ.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/Quy định đào tạo AEP.docx",
+      "path": "library/QD_267_Quy_trinh_hoc_vu_Quan_ly_dao_tao_DHCQ.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/Quyết định-1645-QĐ-BGDĐT.docx",
+      "path": "library/QD_374_Huong_dan_chuyen_doi_ECTS_NEU_2025.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/Quyết định-1709-QĐ-BGDĐT.docx",
+      "path": "library/QD_411_Quy_dinh_bien_soan_giao_trinh_TLGD.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/Quyết định-2333-QĐ-BGDĐT.docx",
+      "path": "library/QD_554_Sua_doi_bo_sung_Quy_dinh_chuyen_doi_tin_chi.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/QĐ 368_QUY CHẾ ĐÀO TẠO ĐẠI HỌC 2024-news.docx",
+      "path": "library/QD_646_Quy_trinh_to_chuc_bao_ve_LVThS_truc_tuyen.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/QĐ 374 ngày 28.03.2025 V.v ban hành Hướng dẫn chuyển đổi ECTS_NEU_2025.docx",
+      "path": "library/QD_713_03_06_2025_Quy_dinh_mo_nganh_CTDT_Hoan_chinh.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/QĐ 374 ngày 28.03.2025_Hướng dẫn chuyển đổi ECTS_NEU_2025_Ban hành.docx",
+      "path": "library/QD_Cong_nhan_ket_qua_ACCA (1).docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/QĐ 715-03.6.2025-Quy chế tuyển sinh đại học.docx",
+      "path": "library/Quy trình thủ tục bảo vệ luận văn,đề án thạc sĩ năm 2025.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/QĐ CÔNG NHẬN KẾT QUẢ ACCA.docx",
+      "path": "library/Quy trình tạm thời về tổ chức bảo vệ luận văn thạc sĩ theo phương thức trực tuyến.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/QĐ229_Quy trinh quan ly đào tạo ĐHCQ_0001.docx",
+      "path": "library/Quy_che_danh_gia_ket_qua_ren_luyen_SV_NEU_2018.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/QĐ411_ban hành Quy định việc biên soạn, lựa chọn, thẩm định, duyệt và sử dụng TLGD, giáo trình giáo dục ĐH của Trường ĐHKTQD.docx",
+      "path": "library/Quyet_dinh_501_QD-DHKTQD_Quy_trinh_thuc_tap_KLTN.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/QĐ554_sửa đổi, bổ sung Quy định công nhận kết quả học tập và chuyển đổi tín chỉ trình độ đại học tại ĐH KTQD.docx",
+      "path": "library/QĐ số 715.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/QĐ_2081 Ban hành quy định Công nhận kết quả học tập và chuyển đổi tín chỉ.docx",
+      "path": "library/Thong_tu_08_2025_TT_BGDDT_Thoi_han_luu_tru_ho_so_tai_lieu.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/Thông tư 8-2025-TT-BGDĐT Quy định thời hạn lưu trữ hồ sơ, tài liệu thuộc lĩnh vực giáo dục và đào tạo.docx",
+      "path": "library/Thong_tu_18_2025_TT_BGDDT_Hoan_Chinh.docx",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/ĐỀ ÁN TUYỂN SINH DHCQ 2024.docx",
+      "path": "library/1.Học vụ_Bảo lưu kết quả tuyển sinh-new-2024.doc",
       "kind": "library",
       "course": "Quy chế"
     },
     {
-      "path": "library/ĐỀ ÁN TUYỂN SINH ĐẠI HỌC NĂM 2023-CẬP NHẬT 13.4.2023.docx",
+      "path": "library/10.Chuyển trường (chuyển đi).doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/11.Chuyển ngành chương trình đào tạo.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/12.Thắc mắc về chương trình đào tạo.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/13.Thắc mắc về kế hoạch đào tạo, thời khóa biểu.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/14.Đăng ký học (dangkyhoc,hocghep,hoc lop rieng).doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/15.Đăng ký học GDQP-AN, Kết quả học tập và trả chứng chỉ GDQP-AN.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/16.Thắc mắc về lịch thi học kỳ.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/17.Cấp lại mật khẩu tài khoản sinh viên PSC-UIS.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/18.Hoãn thi.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/19.Thi bổ sung.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/2. final 22.3.2023-Quy trình học vụ QLĐT ĐHCQ tại NEU năm 2023.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/2.Thôi học đối với tân sinh viên (trước khai giảng chính thức)-new-2024.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/20.Kỳ thi phụ.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/21.Thắc mắc về điểm trên hệ thống PSC-UIS.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/22.Thắc mắc về thông tin sinh viên trên hệ thống PSC-UIS.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/23.Chuẩn đầu ra tin học.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/23.Chuẩn đầu ra tiếng Anh.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/24.Công nhận kết quả học tập và chuyển đổi tín chỉ các học phần tiếng Anh trong chương trình đào tạo.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/25.Công nhận kết quả học tập và chuyển đổi tín chỉ học phần tin học đại cương trong chương trình đào tạo.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/26.Công nhận kết quả học tập và chuyển đổi tín chỉ đối với sinh viên học cùng lúc hai chương trình-2024.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/27.Công nhận kết quả học tập và chuyển đổi tín chỉ đối với sinh viên liên thông CĐ-ĐH,ĐH-ĐHVB2-CQ.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/28.Công nhận KQHT và chuyển đổi tín chỉ đối với sinh viên chuyển trường đến_chuyển ngành chương trình.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/29.Xét công nhận tốt nghiệp.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/3.Các thủ tục liên quan đến hồ sơ tuyển sinh-new-2024.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/30.Cấp giấy chứng nhận tốt nghiệp tạm thời (trong khi chờ cấp bằng).doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/31.Cấp bằng và bảng điểm cuối khóa.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/32.Các dịch vụ do phòng QLĐT cung cấp qua bộ phận một cửa_cửa số 10.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/4.Xác nhận kết quả tuyển sinh đầu vào (hỗ trợ sinh viên nộp cho công ty bảo hiểm...)-new-2024.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/5.Đăng ký học cùng lúc hai chương trình.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/6.Nghỉ học tạm thời tạm dừng học tập theo yêu cầu.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/7.Tiếp nhận sinh viên nghỉ học tạm thời trở lại học tập.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/8.Thôi học theo yêu cầu.doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/9.Chuyển trường (chuyển đến).doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/Quy dinh BL VB2 CQ 2018_edited(T).doc",
+      "kind": "library",
+      "course": "Quy chế"
+    },
+    {
+      "path": "library/Quy trinh bao ve de an TV - Hoc vien - Up.doc",
       "kind": "library",
       "course": "Quy chế"
     }

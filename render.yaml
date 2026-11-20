@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: hocvu-neu-portal
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/public/info
+    envVars:
+      - key: QUYCHENEU_DEMO
+        value: "1"
+      - key: QUYCHENEU_LLM
+        value: extractive
+      - key: QUYCHENEU_ALLOW_WORK_EMAILS
+        value: "1"
+      - key: QUYCHENEU_ADMIN_PASSWORD
+        value: admin123
