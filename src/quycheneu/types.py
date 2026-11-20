@@ -34,6 +34,7 @@ class Fact:
     doc_id: int
     doc_title: str
     page: int
+    validity_status: str = "active"
 
 
 @dataclass
@@ -74,3 +75,5 @@ class Answer:
     latency_ms: float = 0.0
     attachment: str | None = None  # path to a decrypted document for fetch_doc
     trace_id: str = ""  # OpenTelemetry trace id when tracing is on, else a random id
+    resolved_question: str | None = None  # contextualized question when resolved by conversation memory
+    version_note: str | None = None  # version/cohort clarification notice when multiple regulation versions apply

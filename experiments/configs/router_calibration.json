@@ -1,0 +1,15 @@
+{
+  "name": "router_calibration",
+  "type": "router_calibration",
+  "research_questions": ["RQ1"],
+  "hypothesis": "Bộ phân loại ý định RulesEngine tiếng Việt đạt độ chính xác cao và độ hiệu chuẩn (ECE) ổn định trên bộ câu hỏi Học vụ NEU.",
+  "dataset": "evals/data",
+  "split": "all",
+  "settings": {
+    "llm_backend": "extractive",
+    "s1_engine": "rules"
+  },
+  "params": {
+    "bins": 10
+  }
+}

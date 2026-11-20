@@ -90,6 +90,9 @@ class AgentState(TypedDict, total=False):
     question: str
     intent: str
     widen: bool
+    history: str
+    session_id: str | None
+    cohort: int | None
     tracer: Tracer
     search_tool: str
     extra_tools: tuple[str, ...]
@@ -136,8 +139,12 @@ class System2Agent:
         g.add_edge("answer", END)
         return g.compile()
 
-    def run(self, question: str, tracer: Tracer, *, intent: str = "other", widen: bool = False) -> Draft:
-        out = self.graph.invoke({"question": question, "intent": intent, "widen": widen, "tracer": tracer})
+    def run(self, question: str, tracer: Tracer, *, intent: str = "other", widen: bool = False,
+            history: str = "", session_id: str | None = None,
+            cohort: int | None = None) -> Draft:
+        out = self.graph.invoke({"question": question, "intent": intent, "widen": widen,
+                                 "history": history, "session_id": session_id,
+                                 "cohort": cohort, "tracer": tracer})
         chunks, text = out["chunks"], out["text"]
         return Draft(text=text, chunks=chunks, citations=cited_refs(text, chunks), verdicts=out["verdicts"])
 
@@ -165,13 +172,32 @@ class System2Agent:
                 "step": 1, "k": self.top_k * (2 if widen else 1), "pool": {}, "verdicts": []}
 
     def _act(self, s: AgentState) -> AgentState:
+        from quycheneu.versioning import detect_cohorts
+
         pool, filters = dict(s["pool"]), s["filters"]
         scope = _scope(filters)
         tool = s["search_tool"] if filters.get("kind") else "search"
+        session_id = s.get("session_id")
+        cohort = s.get("cohort")
+        q_cohorts = detect_cohorts(s["question"])
+        # If the user compares multiple cohorts (e.g. "K60 và K66 khác nhau thế nào?"), retrieve for each cohort!
+        if len(q_cohorts) > 1:
+            per_k = max(2, s["k"] // len(q_cohorts))
+            base_q = s["question"]
+            for c_target in q_cohorts:
+                c_label = f"{scope}, cohort=K{c_target}"
+                with s["tracer"].span(f"s2.tool.{tool}", query=base_q, **filters) as span:
+                    hits = self.db.search(base_q, k=per_k, session_id=session_id, cohort=c_target, **filters)
+                    span["detail"] = f"'{base_q}' [{c_label}] → {len(hits)} hits"
+                for c in hits:
+                    pool.setdefault(c.id, c)
+            return {"pool": pool}
+
         for q in s["queries"]:
+            c_label = f"{scope}, cohort=K{cohort}" if cohort else scope
             with s["tracer"].span(f"s2.tool.{tool}", query=q, **filters) as span:
-                hits = self.db.search(q, k=s["k"], **filters)
-                span["detail"] = f"'{q}' [{scope}] → {len(hits)} hits"
+                hits = self.db.search(q, k=s["k"], session_id=session_id, cohort=cohort, **filters)
+                span["detail"] = f"'{q}' [{c_label}] → {len(hits)} hits"
             for c in hits:
                 pool.setdefault(c.id, c)
         return {"pool": pool}
@@ -188,16 +214,17 @@ class System2Agent:
 
     def _tools(self, s: AgentState) -> AgentState:
         chunks = sorted(s["pool"].values(), key=lambda c: -c.score)[: s["k"] + 2]
+        session_id = s.get("session_id")
         if "facts_lookup" in s["extra_tools"]:
             with s["tracer"].span("s2.tool.facts_lookup") as span:
-                facts = top_facts(s["question"], self.db.all_facts())
+                facts = top_facts(s["question"], self.db.all_facts(session_id=session_id))
                 chunks = [Chunk(id=-100 - i, doc_id=f.doc_id, doc_title=f.doc_title, page=f.page,
                                 text=f"{f.attribute}: {f.value}", kind="personal")
                           for i, f in enumerate(facts)] + chunks
                 span["detail"] = " | ".join(f"{f.attribute}: {f.value}" for f in facts) or "no matching facts"
         if "get_document" in s["extra_tools"]:
             with s["tracer"].span("s2.tool.get_document") as span:
-                doc = best_document(s["question"], self.db.list_documents())
+                doc = best_document(s["question"], self.db.list_documents(session_id=session_id))
                 pages = self.db.document_chunks(doc["id"])[:3] if doc else []
                 chunks = pages + [c for c in chunks if c.id not in {p.id for p in pages}]
                 span["detail"] = f"{doc['title']} ({len(pages)} passages)" if doc else "no matching document"
@@ -220,16 +247,22 @@ class System2Agent:
         return {"chunks": chunks, "verdicts": [*s["verdicts"], verdict]}
 
     def _answer(self, s: AgentState) -> AgentState:
+        history = s.get("history", "")
         with s["tracer"].span("s2.answer", sources=len(s["chunks"])) as span:
-            text = self.reasoner.answer(s["question"], s["chunks"])
-            span["detail"] = f"{len(s['chunks'])} sources"
+            if history:
+                text = self.reasoner.answer(s["question"], s["chunks"], history=history)
+            else:
+                text = self.reasoner.answer(s["question"], s["chunks"])
+            span["detail"] = f"{len(s['chunks'])} sources" + (" (+memory)" if history else "")
         return {"text": text}
 
-    def plain_rag(self, question: str, tracer: Tracer) -> Draft:
+    def plain_rag(self, question: str, tracer: Tracer, *, history: str = "",
+                  session_id: str | None = None) -> Draft:
         """Baseline B1: retrieve once, answer once. No planning, no guards."""
         with tracer.span("plain.search") as s:
-            chunks = self.db.search(question, k=self.top_k)
+            chunks = self.db.search(question, k=self.top_k, session_id=session_id)
             s["detail"] = f"{len(chunks)} hits"
         with tracer.span("plain.answer"):
-            text = self.reasoner.answer(question, chunks)
+            text = (self.reasoner.answer(question, chunks, history=history)
+                    if history else self.reasoner.answer(question, chunks))
         return Draft(text=text, chunks=chunks, citations=cited_refs(text, chunks))

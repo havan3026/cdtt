@@ -9,7 +9,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
+import shutil
 import time
 from pathlib import Path
 from typing import Literal
@@ -23,6 +26,7 @@ from quycheneu.decision.text import norm_set, overlap_f1
 from quycheneu.guardrails import IDK, GroundingResult, check_input, check_pii, ground_answer
 from quycheneu.guardrails.pii import redact
 from quycheneu.llm.base import Reasoner
+from quycheneu.memory import ConversationMemory
 from quycheneu.observability import Tracer
 from quycheneu.storage import Database
 from quycheneu.types import Answer
@@ -39,19 +43,64 @@ class Orchestrator:
         thr = settings.grounding_threshold
         self.grounder = Grounder(rule=settings.grounding, thresholds={settings.grounding: thr} if thr else {})
         self._agents: dict[tuple, System2Agent] = {}
+        self._sessions: dict[str, ConversationMemory] = {}
+
+    def get_memory(self, session_id: str = "default") -> ConversationMemory:
+        """Return the persistent ConversationMemory for `session_id`."""
+        if session_id not in self._sessions:
+            self._sessions[session_id] = ConversationMemory(
+                max_turns=self.settings.memory_turns, session_id=session_id, db=self.db
+            )
+        return self._sessions[session_id]
+
+    def clear_memory(self, session_id: str | None = None) -> None:
+        """Clear conversation history for one session, or all sessions when `session_id` is None."""
+        if session_id:
+            if session_id in self._sessions:
+                self._sessions[session_id].clear()
+            else:
+                self.db.clear_memory_turns(session_id)
+        else:
+            self._sessions.clear()
+            self.db.clear_memory_turns(None)
+
+    @staticmethod
+    def _session_export_dir(session_id: str) -> str:
+        return f"sess_{hashlib.sha256(session_id.encode('utf-8')).hexdigest()[:16]}"
+
+    def end_session(self, session_id: str) -> int:
+        """End a user session: clear memory, deactivate personal docs, and purge exported decrypted files."""
+        self.clear_memory(session_id)
+        self._sessions.pop(session_id, None)
+        deactivated = self.db.deactivate_session_documents(session_id, vault=self.vault)
+        export_dir = self.settings.data_dir / "exports" / self._session_export_dir(session_id)
+        if export_dir.exists():
+            shutil.rmtree(export_dir, ignore_errors=True)
+        if deactivated:
+            from quycheneu.graph import KnowledgeGraph
+
+            KnowledgeGraph(self.db).rebuild()
+        return deactivated
 
     def handle(self, question: str, *, mode: Mode = "ours", guardrails: bool = True,
-               tau: float | None = None) -> Answer:
+               tau: float | None = None, memory: ConversationMemory | None = None,
+               session_id: str | None = None) -> Answer:
         """mode='ours' is S1+S2; 'agent' always uses S2; 'plain' is the plain-RAG baseline.
 
         `tau` overrides the System-1 confidence threshold (settings.tau_fast) for experiments.
+        `memory` or `session_id` enables multi-turn conversation memory (<0.5 ms System-1 resolution)
+        and session-isolated personal document access.
         """
+        if memory is None and session_id is not None:
+            memory = self.get_memory(session_id)
+        eff_session = session_id or (memory.session_id if memory is not None else None)
         tracer = Tracer()
         tau = self.settings.tau_fast if tau is None else tau
         start, calls_before = time.perf_counter(), self.reasoner.calls
         tokens_before = getattr(self.reasoner, "tokens", 0)
         with tracer.request(mode=mode, guardrails=guardrails, tau=tau) as root:
-            answer = self._handle(question, mode, guardrails, tracer, tau)
+            answer = self._handle(question, mode, guardrails, tracer, tau,
+                                  memory=memory, session_id=eff_session)
             root.update(path=answer.path, intent=answer.intent, confidence=round(answer.confidence, 4))
         answer.trace = tracer.steps
         answer.trace_id = tracer.trace_id
@@ -93,11 +142,22 @@ class Orchestrator:
         route = self.engine.route(question)
         return self._fast_path(question, route.label, route.probability, tracer, tau=0.0)
 
-    def _handle(self, question: str, mode: Mode, guardrails: bool, tracer: Tracer, tau: float) -> Answer:
+    def _handle(self, question: str, mode: Mode, guardrails: bool, tracer: Tracer, tau: float,
+                memory: ConversationMemory | None = None,
+                session_id: str | None = None) -> Answer:
         agent = self._agent(guardrails)
         if mode == "plain":
-            draft = agent.plain_rag(question, tracer)
-            return Answer(text=draft.text, citations=draft.citations, path="PLAIN")
+            mem_res = memory.resolve(question) if memory is not None else None
+            effective_q = mem_res.resolved if mem_res else question
+            history_ctx = mem_res.context_summary if mem_res else ""
+            draft = agent.plain_rag(effective_q, tracer, history=history_ctx, session_id=session_id)
+            ans = Answer(
+                text=draft.text, citations=draft.citations, path="PLAIN",
+                resolved_question=effective_q if (mem_res and mem_res.is_followup and effective_q != question) else None,
+            )
+            if memory is not None:
+                memory.record(question, effective_q, ans)
+            return ans
 
         verdicts = []
         if guardrails:
@@ -108,20 +168,57 @@ class Orchestrator:
             if not v.passed:
                 return Answer(text=BLOCKED_TEXT, path="BLOCKED", guard_verdicts=verdicts)
 
+        mem_res = None
+        effective_q = question
+        history_ctx = ""
+        active_cohort = None
+        if memory is not None:
+            with tracer.span("s1.memory") as s:
+                mem_res = memory.resolve(question)
+                s["detail"] = mem_res.detail
+            effective_q = mem_res.resolved
+            history_ctx = mem_res.context_summary
+            active_cohort = mem_res.cohort
+        else:
+            from quycheneu.versioning import detect_cohorts
+
+            cs = detect_cohorts(effective_q)
+            active_cohort = cs[0] if len(cs) == 1 else None
+
         with tracer.span("s1.router") as s:
-            route = self.engine.route(question)
-            s["detail"] = f"{route.label} (p={route.probability:.2f})"
+            route = self.engine.route(effective_q)
+            if (mem_res and mem_res.is_followup and route.label == "other"
+                    and mem_res.inherited_intent and mem_res.inherited_intent != "other"):
+                intent_label = mem_res.inherited_intent
+                s["detail"] = f"{intent_label} (kế thừa từ lượt trước; gốc={route.label} p={route.probability:.2f})"
+            else:
+                intent_label = route.label
+                s["detail"] = f"{route.label} (p={route.probability:.2f})"
+
+        resolved_tag = effective_q if (mem_res and mem_res.is_followup and effective_q != question) else None
 
         if mode == "ours" and route.probability >= tau:
-            fast = self._fast_path(question, route.label, route.probability, tracer, tau)
+            fast = self._fast_path(effective_q, intent_label, route.probability, tracer, tau,
+                                   session_id=session_id, cohort=active_cohort)
             if fast is not None:
+                if guardrails and fast.intent == "fact_lookup":
+                    with tracer.span("s1.guard.pii") as s:
+                        fast.text, p_verdict = check_pii(fast.text, effective_q)
+                        fast.guard_verdicts.append(p_verdict)
+                        s["detail"] = p_verdict.detail
                 fast.guard_verdicts = verdicts + fast.guard_verdicts
+                fast.resolved_question = resolved_tag
+                if fast.intent == "fact_lookup":
+                    fast.version_note = self._build_version_note(effective_q, active_cohort, memory, fast.text)
+                if memory is not None:
+                    memory.record(question, effective_q, fast)
                 return fast
 
         with tracer.span("escalate") as s:
-            s["detail"] = f"to System 2 (intent={route.label}, p={route.probability:.2f}, " \
+            s["detail"] = f"to System 2 (intent={intent_label}, p={route.probability:.2f}, " \
                           f"tau={tau})"
-        draft = agent.run(question, tracer, intent=route.label)
+        draft = agent.run(effective_q, tracer, intent=intent_label, history=history_ctx,
+                          session_id=session_id, cohort=active_cohort)
         verdicts += draft.verdicts
         text, citations = draft.text, draft.citations
 
@@ -132,7 +229,8 @@ class Orchestrator:
             if not g.verdict.passed:
                 with tracer.span("s2.retry") as s:
                     s["detail"] = "nothing grounded: searching wider and answering again"
-                draft = agent.run(question, tracer, intent=route.label, widen=True)
+                draft = agent.run(effective_q, tracer, intent=intent_label, widen=True,
+                                  history=history_ctx, session_id=session_id, cohort=active_cohort)
                 with tracer.span("s1.guard.grounding") as s:
                     g = self._ground(draft.text, draft.chunks)
                     s["detail"] = f"{g.verdict.detail} (score={g.verdict.score:.2f})"
@@ -142,19 +240,51 @@ class Orchestrator:
                 text, citations = IDK, []
             verdicts.append(g.verdict)
             with tracer.span("s1.guard.pii") as s:
-                text, p = check_pii(text, question)
+                text, p = check_pii(text, effective_q)
                 verdicts.append(p)
                 s["detail"] = p.detail
 
-        return Answer(text=text, citations=citations, path="S2", intent=route.label,
-                      confidence=route.probability, guard_verdicts=verdicts)
+        version_note = self._build_version_note(effective_q, active_cohort, memory, text)
+
+        ans = Answer(text=text, citations=citations, path="S2", intent=intent_label,
+                     confidence=route.probability, guard_verdicts=verdicts,
+                     resolved_question=resolved_tag, version_note=version_note)
+        if memory is not None:
+            memory.record(question, effective_q, ans)
+        return ans
+
+    def _build_version_note(self, effective_q: str, active_cohort: int | None,
+                            memory: ConversationMemory | None, text: str) -> str | None:
+        if memory is None or active_cohort is not None or text == IDK:
+            return None
+        from quycheneu.versioning import detect_cohorts, detect_explicit_doc_or_year
+
+        doc_num, yr = detect_explicit_doc_or_year(effective_q)
+        if detect_cohorts(effective_q) or doc_num or yr:
+            return None
+        variants = self.db.detect_cohort_conflict(effective_q)
+        if not variants:
+            return None
+        return (
+            "📌 **Lưu ý phiên bản quy chế & Làm rõ khóa học:** Câu trả lời trên đang áp dụng theo "
+            "**Quy chế hiện hành `712/QĐ-ĐHKTQD` (2025, từ K63 trở đi)**. Hệ thống hiện lưu trữ đồng thời "
+            f"các phiên bản theo khóa: **{'; '.join(variants)}**. Nếu bạn thuộc khóa cũ (ví dụ K60, K61), "
+            "vui lòng phản hồi khóa của bạn (ví dụ: `Mình khóa K60`) để hệ thống tra cứu đúng quy định áp dụng."
+        )
 
     # ---- System 1 fast path ----------------------------------------------------------------
     def _fast_path(self, question: str, intent: str, p_route: float, tracer: Tracer,
-                   tau: float) -> Answer | None:
+                   tau: float, *, session_id: str | None = None,
+                   cohort: int | None = None) -> Answer | None:
         if intent == "fact_lookup":
+            # Khi hỏi khóa cũ (< K63) hoặc so sánh nhiều khóa, chuyển sang System 2 để lọc đúng phiên bản văn bản
+            from quycheneu.versioning import detect_cohorts
+
+            cohorts = [cohort] if cohort is not None else detect_cohorts(question)
+            if any(c < 63 for c in cohorts) or len(cohorts) > 1:
+                return None
             with tracer.span("s1.facts_lookup") as s:
-                m = match_fact(question, self.db.all_facts())
+                m = match_fact(question, self.db.all_facts(session_id=session_id))
                 p = p_route * m.score if m else 0.0
                 s["detail"] = (f"'{m.fact.attribute}' match={m.score:.2f} → p={p:.2f}" if m else "no match")
             if m and p >= tau:
@@ -163,33 +293,97 @@ class Orchestrator:
                               path="S1", intent=intent, confidence=p)
         elif intent == "fetch_doc":
             with tracer.span("s1.fetch_doc") as s:
-                answer = self._fetch(question, p_route, tau)
+                answer = self._fetch(question, p_route, tau, session_id=session_id)
                 s["detail"] = answer.text if answer else "no confident document match"
             return answer
         return None
 
-    def _fetch(self, question: str, p_route: float, tau: float) -> Answer | None:
-        q = norm_set(question, drop_generic=True)
-        scored = sorted(((overlap_f1(q, norm_set(f"{d['title']} {d['doc_type']}".replace("_", " "))), d)
-                         for d in self.db.list_documents()), key=lambda x: -x[0])
-        if not scored or scored[0][0] == 0:
+    @staticmethod
+    def _strip_accents(text: str) -> str:
+        import unicodedata
+
+        text = text.replace("đ", "d").replace("Đ", "D")
+        return "".join(ch for ch in unicodedata.normalize("NFKD", text) if not unicodedata.combining(ch))
+
+    def _fetch(self, question: str, p_route: float, tau: float, *,
+               session_id: str | None = None) -> Answer | None:
+        fetch_noise = frozenset({
+            "gui", "mo", "tai", "xuong", "lay", "xuat", "xem", "xin", "cho", "minh", "toi", "em",
+            "giup", "ban", "goc", "file", "tep", "tai", "lieu", "van", "download", "open", "send",
+        })
+        q_raw = self._strip_accents(question).replace("_", " ").lower()
+        q = {t for t in norm_set(q_raw, drop_generic=True) if t not in fetch_noise}
+        if not q:
             return None
-        score, doc = scored[0]
-        if len(scored) > 1 and scored[1][0] >= score:
+
+        q_years = set(re.findall(r"\b(?:19|20)\d{2}\b", q_raw))
+        candidates = []
+        for d in self.db.list_documents(session_id=session_id):
+            doc_num = d["doc_number"] or ""
+            haystack = self._strip_accents(f"{d['title']} {doc_num} {d['doc_type']}".replace("_", " ")).lower()
+            d_toks = norm_set(haystack)
+            aud_toks = norm_set(self._strip_accents(d["audience"] or "").lower())
+            ext_toks = d_toks | aud_toks
+            score = overlap_f1(q, d_toks)
+            doc_num_matched = False
+            # Boost exact decision number match với ranh giới số (tránh khớp '18' trong '2018' hay '10' trong 'thang điểm 10')
+            if doc_num:
+                num_digits = doc_num.split("/")[0].strip()
+                if num_digits.isdigit():
+                    n_int = int(num_digits)
+                    prefixed_rx = rf"\b(?:quyet\s+dinh|qd|thong\s+tu|tt|cong\s+van|cv|chi\s+thi|so)\s*(?:so\s*)?0*{n_int}(?!\d)"
+                    standalone_rx = rf"(?<!\d)0*{n_int}(?!\d)"
+                    if re.search(prefixed_rx, q_raw):
+                        score = max(score, 0.90)
+                        doc_num_matched = True
+                    elif len(num_digits) >= 3 and re.search(standalone_rx, q_raw):
+                        score = max(score, 0.90)
+                        doc_num_matched = True
+                    elif len(num_digits) <= 2 and len(q & d_toks) >= 2 and re.search(standalone_rx, q_raw):
+                        score = max(score, 0.85)
+                        doc_num_matched = True
+            # Boost strong recall of query words inside title (and audience when title already overlaps)
+            if q and d_toks:
+                common_title = len(q & d_toks)
+                recall_title = common_title / len(q)
+                recall_ext = len(q & ext_toks) / len(q)
+                if (recall_title >= 0.75 and common_title >= 2) or (recall_title >= 0.60 and common_title >= 3):
+                    score = max(score, 0.85 * recall_title + 0.15 * score)
+                if common_title >= 2 and recall_ext >= 0.75:
+                    score = max(score, 0.80 * recall_ext + 0.20 * score)
+            # Khi câu hỏi nêu rõ năm ban hành (VD: 2018, 2021, 2025), phạt văn bản khác năm trừ khi trùng số hiệu
+            if q_years and not doc_num_matched:
+                eff_yr = (d["effective_date"] or "")[:4]
+                doc_years = set(re.findall(r"\b(?:19|20)\d{2}\b", haystack))
+                if eff_yr.isdigit():
+                    doc_years.add(eff_yr)
+                if doc_years and not (q_years & doc_years):
+                    score *= 0.4
+            is_active = 1 if (d["validity_status"] or "active") == "active" else 0
+            candidates.append((score, is_active, d))
+
+        candidates.sort(key=lambda x: (-x[0], -x[1]))
+        if not candidates or candidates[0][0] == 0:
+            return None
+        score, _, doc = candidates[0]
+        if len(candidates) > 1 and candidates[1][0] >= score - 1e-6 and candidates[1][1] == candidates[0][1]:
             score *= 0.5
-        p = p_route * min(1.0, score * 1.5)
+        p = p_route * min(1.0, score * 1.25)
         if p < tau:
             return None
         cite = [f"{doc['title']} (document)"]
         if not doc["vault_file"]:
-            return Answer(text=f"Found '{doc['title']}': {doc['path']}", citations=cite, path="S1",
-                          intent="fetch_doc", confidence=p, attachment=doc["path"])
+            return Answer(text=f"Đã tìm thấy văn bản '{doc['title']}' ({doc['doc_number'] or doc['doc_type']}): {doc['path']}",
+                          citations=cite, path="S1", intent="fetch_doc", confidence=p, attachment=doc["path"])
         try:
             data = self.vault.get(doc["vault_file"])
         except VaultLockedError:
             return Answer(text=f"Found '{doc['title']}', but the vault is locked. Set QUYCHENEU_PASSPHRASE.",
                           citations=cite, path="S1", intent="fetch_doc", confidence=p)
-        out_dir = self.settings.data_dir / "exports"
+        out_dir = (
+            self.settings.data_dir / "exports" / self._session_export_dir(doc["session_id"])
+            if doc["session_id"] else self.settings.data_dir / "exports"
+        )
         out_dir.mkdir(parents=True, exist_ok=True)
         out = out_dir / f"{doc['title']}{Path(doc['path']).suffix}"
         out.write_bytes(data)

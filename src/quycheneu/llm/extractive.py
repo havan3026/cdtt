@@ -13,6 +13,7 @@ from quycheneu.types import Chunk
 
 _SENTENCE = re.compile(r"(?<=[.!?])\s+|\n+")
 _SPLIT = re.compile(r"\b(?:and|vs\.?|versus|with)\b", re.IGNORECASE)
+_YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
 
 
 class ExtractiveReasoner:
@@ -27,12 +28,15 @@ class ExtractiveReasoner:
         parts = [p.strip() for p in _SPLIT.split(question) if len(p.strip()) > 3]
         return parts[:3] if len(parts) > 1 else [question]
 
-    def answer(self, question: str, chunks: list[Chunk]) -> str:
+    def answer(self, question: str, chunks: list[Chunk], *, history: str = "") -> str:
         q = norm_set(question, drop_generic=True)
         if not q or not chunks:
             return IDK
+        q_years = set(_YEAR.findall(question))
         scored: list[tuple[float, int, str]] = []
         for i, c in enumerate(chunks, 1):
+            if q_years and not (q_years <= set(_YEAR.findall(f"{c.doc_title} {c.text}"))):
+                continue
             for sent in _SENTENCE.split(c.text):
                 sent = sent.strip(" -*#\t")
                 if len(sent) < 8:

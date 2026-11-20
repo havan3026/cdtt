@@ -21,7 +21,7 @@ class Settings:
     data_dir: Path = field(default_factory=lambda: Path(_env("DATA_DIR", str(HOME / "data"))).expanduser())
     # LLM used by System 2. "ollama" (local, default) or "extractive" (no model, offline fallback).
     llm_backend: str = field(default_factory=lambda: _env("LLM", "ollama"))
-    llm_model: str = field(default_factory=lambda: _env("LLM_MODEL", "qwen2.5:7b"))
+    llm_model: str = field(default_factory=lambda: _env("LLM_MODEL", "qwen2.5:3b"))
     ollama_url: str = field(default_factory=lambda: _env("OLLAMA_URL", "http://localhost:11434"))
     # System 1 engine: "rules" (zero-dependency baseline). More engines are pluggable (see decision/).
     s1_engine: str = field(default_factory=lambda: _env("S1_ENGINE", "rules"))
@@ -39,6 +39,7 @@ class Settings:
     tau_grounding: float = field(default_factory=lambda: float(_env("TAU_GROUNDING", "0.5")))
     top_k: int = field(default_factory=lambda: int(_env("TOP_K", "5")))
     max_agent_steps: int = field(default_factory=lambda: int(_env("MAX_AGENT_STEPS", "2")))
+    memory_turns: int = field(default_factory=lambda: int(_env("MEMORY_TURNS", "5")))
     # System-2 tools chosen by System 1 per intent . False = search only (+ graph for 'connect').
     agent_tools: bool = field(default_factory=lambda: _env("AGENT_TOOLS", "1") not in ("0", "false", "no"))
     # Passphrase that unlocks the encrypted vault. Never commit it.

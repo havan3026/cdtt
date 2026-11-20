@@ -17,7 +17,7 @@ class LLMUnavailableError(RuntimeError):
 class OllamaReasoner:
     name = "ollama"
 
-    def __init__(self, model: str, url: str = "http://localhost:11434", timeout: float = 180.0):
+    def __init__(self, model: str, url: str = "http://localhost:11434", timeout: float = 300.0):
         self.model, self.url, self.timeout = model, url.rstrip("/"), timeout
         self.calls = 0
         self.tokens = 0  # prompt + completion tokens, for cost/latency research (RQ2)
@@ -27,7 +27,7 @@ class OllamaReasoner:
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "stream": False,
-            "options": {"temperature": 0},
+            "options": {"temperature": 0, "num_ctx": 2048, "num_predict": 120 if json_mode else 280},
         }
         if json_mode:
             payload["format"] = "json"
@@ -39,7 +39,29 @@ class OllamaReasoner:
                 data = json.loads(resp.read())
             self.tokens += int(data.get("prompt_eval_count", 0)) + int(data.get("eval_count", 0))
             return data["message"]["content"].strip()
-        except (urllib.error.URLError, TimeoutError, KeyError) as exc:
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = json.loads(exc.read().decode("utf-8", errors="replace")).get("error", "")
+            except Exception:
+                pass
+            detail = f" (chi tiết từ Ollama: {body})" if body else f" (HTTP {exc.code})"
+            raise LLMUnavailableError(
+                f"Ollama báo lỗi khi chạy model '{self.model}'{detail}. "
+                "Thường do thiếu RAM/VRAM cho model 7B; hãy chuyển sang model 3B: "
+                "`$env:QUYCHENEU_LLM_MODEL='qwen2.5:3b'` hoặc chạy offline: `$env:QUYCHENEU_LLM='extractive'`."
+            ) from exc
+        except TimeoutError as exc:
+            raise LLMUnavailableError(
+                f"Ollama model '{self.model}' bị quá thời gian chờ (Timeout sau {self.timeout:.0f}s). "
+                "Bạn có thể chuyển sang model nhẹ hơn: `$env:QUYCHENEU_LLM_MODEL='qwen2.5:3b'` hoặc chạy offline: `$env:QUYCHENEU_LLM='extractive'`."
+            ) from exc
+        except (urllib.error.URLError, KeyError) as exc:
+            if isinstance(getattr(exc, "reason", None), TimeoutError):
+                raise LLMUnavailableError(
+                    f"Ollama model '{self.model}' bị quá thời gian chờ (Timeout sau {self.timeout:.0f}s). "
+                    "Bạn có thể chuyển sang model nhẹ hơn: `$env:QUYCHENEU_LLM_MODEL='qwen2.5:3b'` hoặc chạy offline: `$env:QUYCHENEU_LLM='extractive'`."
+                ) from exc
             raise LLMUnavailableError(
                 f"Could not reach Ollama model '{self.model}' at {self.url}. Is `ollama serve` running and "
                 f"the model pulled (`ollama pull {self.model}`)? Or set QUYCHENEU_LLM=extractive."
@@ -53,12 +75,17 @@ class OllamaReasoner:
             queries = []
         return queries[:3] or [question]
 
-    def answer(self, question: str, chunks: list[Chunk]) -> str:
+    def answer(self, question: str, chunks: list[Chunk], *, history: str = "") -> str:
         if not chunks:
             from quycheneu.guardrails import IDK
 
             return IDK
-        user = f"Sources:\n{format_sources(chunks)}\n\nQuestion: {question}"
+        ctx = (
+            "Recent conversation context (for reference only; cite ONLY the numbered sources below):\n"
+            f"{history}\n\n"
+            if history else ""
+        )
+        user = f"{ctx}Sources:\n{format_sources(chunks)}\n\nQuestion: {question}"
         return self._chat(ANSWER_SYSTEM, user)
 
 

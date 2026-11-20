@@ -1,0 +1,15 @@
+{
+  "name": "tau_sweep_offline",
+  "type": "tau_sweep",
+  "research_questions": ["RQ1", "RQ2"],
+  "hypothesis": "Quét ngưỡng tự tin tau từ 0.50 đến 0.95 cho thấy tau=0.75 cân bằng tốt giữa tỷ lệ trả lời nhanh S1 và độ chính xác.",
+  "dataset": "evals/data",
+  "split": "all",
+  "settings": {
+    "llm_backend": "extractive",
+    "s1_engine": "rules"
+  },
+  "params": {
+    "taus": [0.5, 0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95]
+  }
+}

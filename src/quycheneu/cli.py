@@ -1,13 +1,13 @@
 """Command-line interface.
 
-    quycheneu ui --demo              open the chat UI with the fictional demo student
-    quycheneu ui                     open the chat UI with your own documents
-    quycheneu add <files/folders>    add your documents
-    quycheneu ask "question"         ask from the terminal
-    quycheneu docs | facts | audit   inspect what quycheneu knows and did
-    quycheneu traces | trace <id>    past answers and every step behind them
-    quycheneu eval                   run the evaluation
-    quycheneu experiment list|run    reproducible research experiments (see docs/research/)
+    quycheneu ui --demo              mở giao diện web với bộ 42 văn bản Quy chế Học vụ NEU
+    quycheneu ui                     mở giao diện web với thư viện tài liệu của bạn
+    quycheneu add <files/folders>    nạp file hoặc thư mục tài liệu
+    quycheneu ask "question"         hỏi trực tiếp từ terminal
+    quycheneu docs | facts | audit   xem danh sách văn bản, bảng facts, nhật ký kiểm toán
+    quycheneu traces | trace <id>    xem lịch sử truy vết chi tiết từng bước xử lý
+    quycheneu eval                   chạy bộ đánh giá Học vụ NEU
+    quycheneu experiment list|run    chạy thí nghiệm lặp lại được (experiments/configs/)
 """
 
 from __future__ import annotations
@@ -82,7 +82,12 @@ def _app(args: argparse.Namespace):
         _use_demo()
     from quycheneu.app import build_app
 
-    return build_app()
+    app = build_app()
+    if not app.db.list_documents() and (DEMO_DIR / "quycheneu.db").exists():
+        app.db.close()
+        _use_demo()
+        app = build_app()
+    return app
 
 
 # ---- commands ------------------------------------------------------------------------------
@@ -93,15 +98,23 @@ def cmd_ui(args: argparse.Namespace) -> int:
     if args.demo:
         _use_demo()
     else:
-        _ask_passphrase()
+        from quycheneu.app import build_app
+
+        app = build_app()
+        empty = not app.db.list_documents()
+        app.db.close()
+        if empty:
+            _use_demo()
+        else:
+            _ask_passphrase()
     _choose_llm()
     env = dict(os.environ, CHAINLIT_APP_ROOT=str(UI_DIR))
     cmd = [sys.executable, "-m", "chainlit", "run", str(UI_DIR / "chainlit_app.py"), "--port", str(args.port)]
     if args.no_browser:
         cmd.append("--headless")
-    where = "the demo student" if args.demo else f"your documents in {Settings().data_dir}"
-    print(f"\n✨ Học vụ NEU đang khởi động với {where}.\n   Open http://localhost:{args.port} "
-          "if your browser doesn't open by itself. Press Ctrl+C to stop.\n")
+    where = "bộ 42 văn bản Quy chế Học vụ NEU (--demo)" if args.demo else f"dữ liệu tại {Settings().data_dir}"
+    print(f"\n✨ Học vụ NEU đang khởi động với {where}.\n   Mở http://localhost:{args.port} "
+          "nếu trình duyệt không tự mở. Nhấn Ctrl+C để dừng.\n")
     sys.stdout.flush()
     try:
         return subprocess.call(cmd, env=env)
@@ -123,7 +136,8 @@ def cmd_add(args: argparse.Namespace) -> int:
     for f in _files(args.paths):
         try:
             r = ingest_file(f, app.db, app.vault, course=args.course or ("Quy chế" if args.demo else None),
-                            semester=args.semester, kind=args.kind)
+                            semester=args.semester, kind=args.kind,
+                            session_id=getattr(args, "session", None))
             if getattr(args, "demo", False) and not r.duplicate:
                 register_in_manifest(f, demo_docs_dir, course=args.course,
                                      semester=args.semester, kind=args.kind)
@@ -141,9 +155,13 @@ def cmd_add(args: argparse.Namespace) -> int:
 def print_answer(answer, show_trace: bool) -> None:
     badge = {"S1": "⚡ System 1 (fast)", "S2": "🧠 System 2 (agent)", "BLOCKED": "🛡 blocked",
              "PLAIN": "plain RAG"}[answer.path]
+    if answer.resolved_question:
+        print(f"\n🔗 Nối ngữ cảnh: {answer.resolved_question}")
     print(f"\n{answer.text}\n")
     if answer.citations:
         print("Sources: " + "; ".join(answer.citations))
+    if answer.version_note:
+        print(f"\n{answer.version_note}\n")
     print(f"[{badge} · intent={answer.intent} · confidence={answer.confidence:.2f} · "
           f"LLM calls={answer.llm_calls} · {answer.latency_ms:.0f} ms · trace {answer.trace_id[:12]}]")
     if show_trace:
@@ -157,9 +175,10 @@ def cmd_ask(args: argparse.Namespace) -> int:
         _use_demo()
     _choose_llm(quiet=True)
     app = _app(argparse.Namespace())
+    session_id = None if getattr(args, "no_memory", False) else getattr(args, "session", "cli")
     try:
         answer = app.orchestrator.handle(" ".join(args.question), mode=args.mode,
-                                         guardrails=not args.no_guardrails)
+                                         guardrails=not args.no_guardrails, session_id=session_id)
     except LLMUnavailableError as exc:
         print(f"✗ {exc}")
         return 1
@@ -167,10 +186,53 @@ def cmd_ask(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_memory(args: argparse.Namespace) -> int:
+    app = _app(args)
+    if args.clear:
+        target = None if args.all else args.session
+        app.orchestrator.clear_memory(target)
+        print(f"✓ Đã xóa bộ nhớ hội thoại ({'tất cả phiên' if target is None else f'phiên {target!r}'}).")
+        return 0
+    turns = app.db.load_memory_turns(args.session, limit=app.settings.memory_turns)
+    if not turns:
+        print(f"Bộ nhớ hội thoại (phiên '{args.session}') đang trống.")
+        return 0
+    print(f"Bộ nhớ hội thoại · phiên '{args.session}' ({len(turns)} lượt gần nhất):")
+    for i, t in enumerate(turns, 1):
+        resolved = f"  → {t.resolved_question}" if t.resolved_question != t.question else ""
+        print(f"  #{i} [{t.path}/{t.intent}] Hỏi: {t.question}{resolved}")
+        print(f"     Đáp: {t.answer[:140]}{'...' if len(t.answer) > 140 else ''}")
+    return 0
+
+
 def cmd_docs(args: argparse.Namespace) -> int:
-    for d in _app(args).db.list_documents():
-        lock = "🔒" if d["sensitive"] else "  "
-        print(f"{d['id']:>3} {lock} {d['title']:<32} {d['doc_type']:<12} {d['kind']:<9} {d['course'] or ''}")
+    session_id = getattr(args, "session", None)
+    include_inactive = getattr(args, "all", False)
+    for d in _app(args).db.list_documents(session_id=session_id, include_inactive=include_inactive):
+        lock = "🔒" if d["sensitive"] else "🌐"
+        v_status = d["validity_status"] or "active"
+        c_from, c_to = d["cohort_from"], d["cohort_to"]
+        cohort_str = f"K{c_from}-K{c_to}" if (c_from and c_to and c_to < 90) else (f"K{c_from}+" if c_from else "All")
+        num_str = d["doc_number"] or "–"
+        rel = f" ({d['relation_type']} {d['related_doc']})" if d["relation_type"] and d["related_doc"] else ""
+        status = " [INACTIVE]" if not d["active"] else (f" [session:{d['session_id'][:8]}]" if d["session_id"] else "")
+        print(f"{d['id']:>3} {lock} {num_str:<18} {v_status:<13} {cohort_str:<8} {d['effective_date'] or '–':<11} "
+              f"{d['title'][:36]:<36}{rel}{status}")
+    return 0
+
+
+def cmd_contacts(args: argparse.Namespace) -> int:
+    from quycheneu.guardrails.pii import default_contacts_path, load_official_contacts
+
+    path = default_contacts_path()
+    contacts = load_official_contacts(path)
+    print(f"Danh mục liên hệ công vụ chính thức ({len(contacts)} đơn vị · nguồn file: {path}):")
+    for c in contacts:
+        emails = ", ".join(c.emails) or "–"
+        phones = ", ".join(c.phones) or "–"
+        web = f" | Web: {c.website}" if c.website else ""
+        addr = f"\n    Địa chỉ: {c.address}" if c.address else ""
+        print(f"  • {c.unit}\n    Email: {emails} | ĐT: {phones}{web}{addr}\n    Nguồn: {c.source} (cập nhật: {c.updated_at})")
     return 0
 
 
@@ -179,7 +241,7 @@ def cmd_library(args: argparse.Namespace) -> int:
 
     rows = _app(args).db.library_tree()
     print(render_tree(build_tree(rows), show_topics=not args.no_topics) if rows else
-          "Your library is empty. Add notes with: quycheneu add <folder> --course OS --semester 5")
+          'Thư viện tài liệu đang trống. Nạp tài liệu bằng: quycheneu add <thư_mục> --course "Quy chế"')
     return 0
 
 
@@ -191,15 +253,17 @@ def cmd_graph(args: argparse.Namespace) -> int:
         g.rebuild()
     if not args.entity:
         counts = g.counts()
-        print("Knowledge graph: " + ", ".join(f"{n} {t.lower()}{'s' if n != 1 else ''}" for t, n in counts.items()))
-        for type_ in ("Course", "Project", "Certification", "Skill"):
+        print("Đồ thị tri thức Học vụ NEU: " + ", ".join(f"{n} {t}" for t, n in counts.items()))
+        for type_ in ("Regulation", "Cohort", "Concept", "Course", "Project", "Certification", "Skill"):
             if counts.get(type_):
-                print(f"  {type_}s: {', '.join(g.names(type_))}")
-        print('\nInspect one: quycheneu graph "DBMS"')
+                names = g.names(type_)
+                preview = ", ".join(names[:12]) + (f" ... (+{len(names) - 12})" if len(names) > 12 else "")
+                print(f"  {type_} ({len(names)}): {preview}")
+        print('\nXem quan hệ một thực thể: quycheneu graph "712/QĐ-ĐHKTQD"')
         return 0
     rows = g.neighbors(args.entity)
     if not rows:
-        print(f"Nothing called '{args.entity}' in the graph. Try: quycheneu graph")
+        print(f"Không tìm thấy thực thể '{args.entity}' trong đồ thị. Thử: quycheneu graph")
         return 1
     for direction, rel, other, ref in rows:
         arrow = f"–{rel}→" if direction == "out" else f"←{rel}–"
@@ -257,20 +321,32 @@ def cmd_demo(args: argparse.Namespace) -> int:
         shutil.rmtree(DEMO_DIR)
         print(f"Removed the old demo library at {DEMO_DIR}.")
     _use_demo()
-    print('\nDemo ready. Next:\n  quycheneu ui --demo\n  quycheneu ask --demo "When is my DBMS exam?" --trace')
+    print('\nDữ liệu mẫu Học vụ NEU đã sẵn sàng. Tiếp theo:\n'
+          '  quycheneu ui --demo\n'
+          '  quycheneu ask --demo "Một tín chỉ yêu cầu tối thiểu bao nhiêu giờ giảng lý thuyết?" --trace')
     return 0
 
 
 def cmd_eval(args: argparse.Namespace) -> int:
-    from quycheneu.evaluation import run_eval, to_markdown
+    from quycheneu.evaluation import error_analysis_markdown, run_eval, to_markdown
 
     _choose_llm()
     try:
-        results = run_eval(Path(args.data), Settings(), systems=args.systems, out_dir=Path(args.out))
+        results = run_eval(
+            Path(args.data),
+            Settings(),
+            systems=args.systems,
+            out_dir=Path(args.out),
+            use_judge=args.judge,
+            judge_model=args.judge_model,
+            include_multiturn=not args.no_multiturn,
+            reuse_demo=args.reuse_demo,
+        )
     except LLMUnavailableError as exc:
         print(f"✗ {exc}")
         return 1
     print(to_markdown(results))
+    print(error_analysis_markdown(results))
     print(f"Saved to {args.out}/ (summary.md, summary.json, details.jsonl)")
     return 0
 
@@ -291,6 +367,9 @@ def cmd_experiment(args: argparse.Namespace) -> int:
 
     configs = sorted((REPO_ROOT / "experiments" / "configs").glob("*.json"))
     if args.action == "list":
+        if not configs:
+            print(f"Chưa có file cấu hình thí nghiệm trong {REPO_ROOT / 'experiments' / 'configs'}.")
+            return 0
         for c in configs:
             cfg = load_config(c)
             print(f"{c.name:<34} {cfg['type']:<20} {', '.join(cfg['research_questions']):<10} "
@@ -315,7 +394,7 @@ def cmd_experiment(args: argparse.Namespace) -> int:
     except LLMUnavailableError as exc:
         print(f"✗ {exc}")
         return 1
-    print((run_dir / "summary.md").read_text())
+    print((run_dir / "summary.md").read_text(encoding="utf-8"))
     print(f"Saved to {run_dir.relative_to(REPO_ROOT) if run_dir.is_relative_to(REPO_ROOT) else run_dir}/")
     return 0
 
@@ -326,31 +405,46 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="New here? Run:  quycheneu ui --demo")
     sub = parser.add_subparsers(dest="command", required=True, metavar="command")
     demo_flag = argparse.ArgumentParser(add_help=False)
-    demo_flag.add_argument("--demo", action="store_true", help="use the fictional demo student")
+    demo_flag.add_argument("--demo", action="store_true", help="dùng bộ dữ liệu mẫu 42 văn bản Quy chế Học vụ NEU")
 
-    p = sub.add_parser("ui", parents=[demo_flag], help="open the chat app in your browser")
+    p = sub.add_parser("ui", parents=[demo_flag], help="mở giao diện web chat Học vụ NEU trên trình duyệt")
     p.add_argument("--port", type=int, default=8000)
-    p.add_argument("--no-browser", action="store_true", help="don't open a browser window")
+    p.add_argument("--no-browser", action="store_true", help="không tự động mở cửa sổ trình duyệt")
     p.set_defaults(func=cmd_ui)
 
-    p = sub.add_parser("add", aliases=["ingest"], parents=[demo_flag], help="add your files or folders")
+    p = sub.add_parser("add", aliases=["ingest"], parents=[demo_flag], help="nạp file hoặc thư mục tài liệu")
     p.add_argument("paths", nargs="+")
-    p.add_argument("--course", help="course name, e.g. OS")
+    p.add_argument("--course", help='nhóm/chuyên mục tài liệu, VD: "Quy chế"')
     p.add_argument("--semester", type=int, help="semester number (auto-detected from paths like sem5/)")
     p.add_argument("--kind", choices=["library", "personal"],
-                   help="library = notes/books, personal = marksheets/certificates (auto-detected)")
+                   help="library = quy chế chung Admin (công khai), personal = tài liệu cá nhân theo phiên")
+    p.add_argument("--session", help="session id to isolate personal documents (deactivated when session ends)")
     p.set_defaults(func=cmd_add)
 
     p = sub.add_parser("ask", parents=[demo_flag], help="ask a question in the terminal")
     p.add_argument("question", nargs="+")
     p.add_argument("--trace", action="store_true", help="show every System 1 / System 2 step")
+    p.add_argument("--session", default="cli", help="conversation memory session id (default: cli)")
+    p.add_argument("--no-memory", action="store_true", help="disable conversation memory for this question")
     p.add_argument("--mode", choices=["ours", "agent", "plain"], default="ours", help=argparse.SUPPRESS)
     p.add_argument("--no-guardrails", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_ask)
 
-    sub.add_parser("docs", parents=[demo_flag], help="list your documents").set_defaults(func=cmd_docs)
-    p = sub.add_parser("graph", parents=[demo_flag], help="knowledge graph: courses, skills, projects")
-    p.add_argument("entity", nargs="?", help="show connections of one entity, e.g. DBMS")
+    p = sub.add_parser("memory", parents=[demo_flag], help="inspect or clear conversation memory")
+    p.add_argument("--session", default="cli", help="session id (default: cli)")
+    p.add_argument("--clear", action="store_true", help="clear conversation memory for this session")
+    p.add_argument("--all", action="store_true", help="with --clear, clear all sessions")
+    p.set_defaults(func=cmd_memory)
+
+    p = sub.add_parser("docs", parents=[demo_flag], help="list your documents")
+    p.add_argument("--session", help="include active personal documents for this session")
+    p.add_argument("--all", action="store_true", help="include deactivated personal documents from ended sessions")
+    p.set_defaults(func=cmd_docs)
+    sub.add_parser("contacts", parents=[demo_flag],
+                   help="list official unit contact directory (whitelisted public contacts)"
+                   ).set_defaults(func=cmd_contacts)
+    p = sub.add_parser("graph", parents=[demo_flag], help="đồ thị tri thức: quy chế, khóa áp dụng, chuyên đề")
+    p.add_argument("entity", nargs="?", help='xem liên kết của một thực thể, VD: "712/QĐ-ĐHKTQD"')
     p.add_argument("--rebuild", action="store_true")
     p.set_defaults(func=cmd_graph)
     p = sub.add_parser("library", parents=[demo_flag], help="your library: semester → course → topics")
@@ -369,8 +463,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("trace_id", help="trace id (or its first characters)")
     p.set_defaults(func=cmd_trace)
 
-    p = sub.add_parser("demo", help="load the fictional demo student")
-    p.add_argument("--reset", action="store_true", help="delete and rebuild the demo library")
+    p = sub.add_parser("demo", help="nạp bộ dữ liệu mẫu 42 văn bản Quy chế Học vụ NEU")
+    p.add_argument("--reset", action="store_true", help="xóa và tạo lại thư viện mẫu từ đầu")
     p.set_defaults(func=cmd_demo)
 
     p = sub.add_parser("train-router", help="train the learned System-1 router (needs the ml extra)")
@@ -387,6 +481,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--data", default=str(EVAL_DATA))
     p.add_argument("--out", default="evals/results")
     p.add_argument("--systems", nargs="*", help="subset of: plain_rag s2_only s1_s2_ours ours_no_guards")
+    p.add_argument("--judge", action="store_true", help="enable LLM-as-a-Judge semantic scoring via Ollama")
+    p.add_argument("--judge-model", help="Ollama model used as semantic judge (default: Settings.llm_model)")
+    p.add_argument("--no-multiturn", action="store_true", help="skip multiturn.jsonl Short-term Memory eval")
+    p.add_argument("--reuse-demo", action="store_true", help="evaluate directly on existing .quycheneu/demo DB")
     p.set_defaults(func=cmd_eval)
     return parser
 

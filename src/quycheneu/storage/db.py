@@ -18,12 +18,23 @@ CREATE TABLE IF NOT EXISTS documents (
     title TEXT NOT NULL,
     path TEXT NOT NULL,
     sha256 TEXT NOT NULL UNIQUE,
-    kind TEXT NOT NULL,              -- 'library' | 'personal'
+    kind TEXT NOT NULL,              -- 'library' (quy chế chung Admin) | 'personal' (tài liệu cá nhân theo phiên)
     doc_type TEXT NOT NULL,          -- notes | book | past_paper | marksheet | certificate | timetable | other
     course TEXT,
     semester INTEGER,
     sensitive INTEGER NOT NULL DEFAULT 0,
-    vault_file TEXT,                 -- encrypted original (sensitive docs only)
+    vault_file TEXT,                 -- encrypted original (personal docs only)
+    session_id TEXT,                 -- NULL = global admin doc; non-NULL = isolated to one user session
+    active INTEGER NOT NULL DEFAULT 1, -- 1 = active; 0 = deactivated after user session ended
+    doc_number TEXT,                 -- Số, ký hiệu văn bản (e.g. '712/QĐ-ĐHKTQD')
+    issued_date TEXT,                -- Ngày ban hành (YYYY-MM-DD)
+    effective_date TEXT,             -- Ngày có hiệu lực (YYYY-MM-DD)
+    audience TEXT,                   -- Đối tượng và phạm vi áp dụng
+    cohort_from INTEGER,             -- Khóa bắt đầu áp dụng (e.g. 54 cho K54)
+    cohort_to INTEGER,               -- Khóa kết thúc áp dụng (e.g. 60 cho K60; 99 cho 'trở đi')
+    validity_status TEXT NOT NULL DEFAULT 'active', -- 'active' | 'cohort_bound' | 'amended' | 'superseded'
+    relation_type TEXT,              -- 'replaces' | 'replaced_by' | 'amends' | 'amended_by'
+    related_doc TEXT,                -- Văn bản liên quan (sửa đổi/bổ sung/thay thế)
     created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS chunks (
@@ -66,6 +77,18 @@ CREATE TABLE IF NOT EXISTS audit (
     action TEXT NOT NULL,
     detail TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS memory_turns (
+    id INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    ts REAL NOT NULL,
+    question TEXT NOT NULL,
+    resolved_question TEXT NOT NULL,
+    answer TEXT NOT NULL,
+    intent TEXT NOT NULL,
+    path TEXT NOT NULL,
+    citations TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_session ON memory_turns(session_id, id);
 """
 
 _WORD = re.compile(r"\w+")
@@ -102,32 +125,128 @@ class Database:
         self.conn.executescript(SCHEMA)
         self._migrate()
 
+    def close(self) -> None:
+        """Close the underlying SQLite connection cleanly (important on Windows to avoid WinError 32)."""
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+
     def _migrate(self) -> None:
         """Add columns introduced after a database was created (older ~/.quycheneu libraries)."""
-        for table, column, decl in [("documents", "semester", "INTEGER"), ("chunks", "topic", "TEXT")]:
+        migrations = [
+            ("documents", "semester", "INTEGER"),
+            ("documents", "session_id", "TEXT"),
+            ("documents", "active", "INTEGER NOT NULL DEFAULT 1"),
+            ("documents", "doc_number", "TEXT"),
+            ("documents", "issued_date", "TEXT"),
+            ("documents", "effective_date", "TEXT"),
+            ("documents", "audience", "TEXT"),
+            ("documents", "cohort_from", "INTEGER"),
+            ("documents", "cohort_to", "INTEGER"),
+            ("documents", "validity_status", "TEXT NOT NULL DEFAULT 'active'"),
+            ("documents", "relation_type", "TEXT"),
+            ("documents", "related_doc", "TEXT"),
+            ("chunks", "topic", "TEXT"),
+        ]
+        for table, column, decl in migrations:
             cols = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
             if column not in cols:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+        # Backfill version metadata for existing documents if not populated yet
+        unversioned = self.conn.execute(
+            "SELECT id, title FROM documents WHERE doc_number IS NULL AND kind = 'library'"
+        ).fetchall()
+        if unversioned:
+            from quycheneu.versioning import extract_version_metadata
+
+            for r in unversioned:
+                vm = extract_version_metadata(r["title"])
+                self.conn.execute(
+                    "UPDATE documents SET doc_number = ?, issued_date = ?, effective_date = ?, audience = ?, "
+                    "cohort_from = ?, cohort_to = ?, validity_status = ?, relation_type = ?, related_doc = ? "
+                    "WHERE id = ?",
+                    (vm.doc_number, vm.issued_date, vm.effective_date, vm.audience,
+                     vm.cohort_from, vm.cohort_to, vm.validity_status, vm.relation_type, vm.related_doc, r["id"]),
+                )
         self.conn.commit()
 
     # ---- documents -------------------------------------------------------------------
-    def find_by_hash(self, sha256: str) -> int | None:
-        row = self.conn.execute("SELECT id FROM documents WHERE sha256 = ?", (sha256,)).fetchone()
+    def find_by_hash(self, sha256: str, *, session_id: str | None = None) -> int | None:
+        row = self.conn.execute(
+            "SELECT id FROM documents WHERE sha256 = ? AND active = 1 AND (session_id IS NULL OR session_id = ?)",
+            (sha256, session_id or ""),
+        ).fetchone()
         return row["id"] if row else None
 
     def add_document(self, *, title: str, path: str, sha256: str, kind: str, doc_type: str,
                      course: str | None, sensitive: bool, vault_file: str | None,
-                     semester: int | None = None) -> int:
+                     semester: int | None = None, session_id: str | None = None,
+                     doc_number: str = "", issued_date: str = "", effective_date: str = "",
+                     audience: str = "", cohort_from: int | None = None, cohort_to: int | None = None,
+                     validity_status: str = "active", relation_type: str = "",
+                     related_doc: str = "") -> int:
+        if not doc_number and kind == "library":
+            from quycheneu.versioning import extract_version_metadata
+
+            vm = extract_version_metadata(title)
+            doc_number = vm.doc_number
+            issued_date = issued_date or vm.issued_date
+            effective_date = effective_date or vm.effective_date
+            audience = audience or vm.audience
+            cohort_from = cohort_from if cohort_from is not None else vm.cohort_from
+            cohort_to = cohort_to if cohort_to is not None else vm.cohort_to
+            validity_status = vm.validity_status
+            relation_type = relation_type or vm.relation_type
+            related_doc = related_doc or vm.related_doc
         cur = self.conn.execute(
             "INSERT INTO documents (title, path, sha256, kind, doc_type, course, semester, sensitive, "
-            "vault_file, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (title, path, sha256, kind, doc_type, course, semester, int(sensitive), vault_file, time.time()),
+            "vault_file, session_id, active, doc_number, issued_date, effective_date, audience, "
+            "cohort_from, cohort_to, validity_status, relation_type, related_doc, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (title, path, sha256, kind, doc_type, course, semester, int(sensitive),
+             vault_file, session_id if kind == "personal" else None,
+             doc_number, issued_date, effective_date, audience or "Đại học chính quy",
+             cohort_from, cohort_to, validity_status, relation_type, related_doc, time.time()),
         )
         self.conn.commit()
         return int(cur.lastrowid)
 
-    def list_documents(self) -> list[sqlite3.Row]:
-        return self.conn.execute("SELECT * FROM documents ORDER BY id").fetchall()
+    def list_documents(self, *, session_id: str | None = None,
+                       include_inactive: bool = False) -> list[sqlite3.Row]:
+        if include_inactive:
+            return self.conn.execute("SELECT * FROM documents ORDER BY id").fetchall()
+        return self.conn.execute(
+            "SELECT * FROM documents WHERE active = 1 AND (session_id IS NULL OR session_id = ?) ORDER BY id",
+            (session_id or "",),
+        ).fetchall()
+
+    def deactivate_session_documents(self, session_id: str, vault=None) -> int:
+        """Deactivate all personal documents uploaded during `session_id` and purge their indexed chunks/facts."""
+        if not session_id:
+            return 0
+        rows = self.conn.execute(
+            "SELECT id, title, vault_file FROM documents WHERE session_id = ? AND kind = 'personal' AND active = 1",
+            (session_id,),
+        ).fetchall()
+        if not rows:
+            return 0
+        for r in rows:
+            doc_id = r["id"]
+            self.conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
+            self.conn.execute("DELETE FROM facts WHERE doc_id = ?", (doc_id,))
+            if vault is not None and r["vault_file"]:
+                try:
+                    (vault.dir / r["vault_file"]).unlink(missing_ok=True)
+                except Exception:
+                    pass
+            self.conn.execute(
+                "UPDATE documents SET active = 0, vault_file = NULL, sha256 = sha256 || '#inactive#' || id WHERE id = ?",
+                (doc_id,),
+            )
+        self.conn.commit()
+        self.audit("session_end", f"deactivated {len(rows)} personal document(s) for session={session_id}")
+        return len(rows)
 
     def get_document(self, doc_id: int) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
@@ -147,11 +266,25 @@ class Database:
 
     def search(self, query: str, k: int = 5, *, course: str | None = None, kind: str | None = None,
                doc_title: str | None = None, semester: int | None = None,
-               topic: str | None = None) -> list[Chunk]:
-        """BM25 full-text search with optional metadata filters. Terms are OR-ed, ranked by BM25."""
+               topic: str | None = None, session_id: str | None = None,
+               cohort: int | None = None) -> list[Chunk]:
+        """BM25 full-text search with metadata filters, session isolation, and version/cohort prioritization."""
+        from quycheneu.versioning import detect_cohorts, detect_explicit_doc_or_year
+
         terms = content_tokens(query)
         if not terms:
             return []
+        cohorts = [cohort] if cohort is not None else detect_cohorts(query)
+        target_cohort = cohorts[0] if len(cohorts) == 1 else None
+        explicit_doc, explicit_year = detect_explicit_doc_or_year(query)
+
+        # When filtering by a specific cohort, strip cohort tokens ('k60', 'k66') from FTS terms so they don't
+        # dilute BM25 ranking inside the regulation text (which doesn't repeat 'K60'/'K66' in every article).
+        if target_cohort is not None:
+            stripped = [t for t in terms if not re.fullmatch(r"k?\d{2}", t) and t != "khóa"]
+            if stripped:
+                terms = stripped
+
         parts = [f'"{t}"' for t in dict.fromkeys(terms)]
         # Vietnamese words are made of several syllables ("tín chỉ", "học phần"): adjacent syllable pairs
         # are added as phrase terms so that BM25 prefers chunks that contain the whole word/phrase.
@@ -159,44 +292,170 @@ class Database:
         for a, b in zip(words, words[1:]):
             if len(a) > 1 and len(b) > 1 and a not in STOPWORDS and b not in STOPWORDS:
                 parts.append(f'"{a} {b}"')
+        # Synonym expansion between older regulations (K54-K62 use "hạng tốt nghiệp") and newer ones ("xếp loại tốt nghiệp")
+        q_lower = query.lower()
+        if "xếp loại tốt nghiệp" in q_lower or ("xếp loại" in q_lower and "tốt nghiệp" in q_lower):
+            parts.extend(['"hạng tốt nghiệp"', '"điểm trung bình"', '"xuất sắc"'])
         match = " OR ".join(dict.fromkeys(parts))
-        sql = (
-            "SELECT c.id, c.doc_id, c.page, c.text, c.topic, d.title, d.course, d.kind, bm25(chunks_fts) AS rank "
+
+        base_sql = (
+            "SELECT c.id, c.doc_id, c.page, c.text, c.topic, d.title, d.course, d.kind, "
+            "d.doc_number, d.validity_status, d.cohort_from, d.cohort_to, d.relation_type, d.related_doc, "
+            "d.effective_date, bm25(chunks_fts) AS rank "
             "FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid JOIN documents d ON d.id = c.doc_id "
-            "WHERE chunks_fts MATCH ?"
+            "WHERE chunks_fts MATCH ? AND d.active = 1 AND (d.session_id IS NULL OR d.session_id = ?)"
         )
-        params: list = [match]
+        params: list = [match, session_id or ""]
         if course:
-            sql += " AND lower(d.course) = lower(?)"
+            base_sql += " AND lower(d.course) = lower(?)"
             params.append(course)
         if kind:
-            sql += " AND d.kind = ?"
+            base_sql += " AND d.kind = ?"
             params.append(kind)
         if doc_title:
-            sql += " AND lower(d.title) LIKE lower(?)"
+            base_sql += " AND lower(d.title) LIKE lower(?)"
             params.append(f"%{doc_title}%")
         if semester is not None:
-            sql += " AND d.semester = ?"
+            base_sql += " AND d.semester = ?"
             params.append(semester)
         if topic:
-            sql += " AND lower(c.topic) LIKE lower(?)"
+            base_sql += " AND lower(c.topic) LIKE lower(?)"
             params.append(f"%{topic}%")
-        sql += " ORDER BY rank LIMIT ?"
-        params.append(k)
-        rows = self.conn.execute(sql, params).fetchall()
+
+        rows: list[sqlite3.Row] = []
+        if target_cohort is not None:
+            # First query specifically inside documents whose cohort range covers target_cohort
+            cohort_sql = (
+                base_sql
+                + " AND d.cohort_from IS NOT NULL AND d.cohort_from <= ? AND d.cohort_to >= ?"
+                + " AND d.validity_status IN ('active', 'cohort_bound') ORDER BY rank LIMIT ?"
+            )
+            rows = list(self.conn.execute(cohort_sql, [*params, target_cohort, target_cohort, k * 2]).fetchall())
+
+        if len(rows) < k:
+            seen_ids = {r["id"] for r in rows}
+            more = self.conn.execute(base_sql + " ORDER BY rank LIMIT ?", [*params, max(k * 6, 30)]).fetchall()
+            rows.extend(r for r in more if r["id"] not in seen_ids)
+        if not rows:
+            return []
+
+        def _version_tier(r: sqlite3.Row) -> int:
+            status = r["validity_status"] or "active"
+            c_from, c_to = r["cohort_from"], r["cohort_to"]
+            doc_num = (r["doc_number"] or "").lower()
+            title_l = (r["title"] or "").lower()
+
+            # 1. Explicit document number or year requested in query
+            if explicit_doc and (explicit_doc in doc_num or explicit_doc in title_l):
+                return 0
+            if explicit_year and explicit_year in title_l:
+                return 0
+
+            # 2. Specific cohort requested (e.g. K60 vs K66)
+            if target_cohort is not None:
+                if c_from is not None and c_to is not None:
+                    if c_from <= target_cohort <= c_to:
+                        # Prefer active over superseded within the same cohort range (e.g. K66 -> QĐ 712 over QĐ 368)
+                        return 0 if status in ("active", "cohort_bound") else 2
+                    return 4  # Mismatched cohort range (e.g. K54-60 doc when asking for K66, or K63+ doc when asking for K60)
+                return 1 if status == "active" else 2
+
+            # 3. Default (no cohort specified): prioritize currently active regulations over old cohort_bound / superseded
+            if status == "active":
+                return 0
+            if status == "amended":
+                return 1
+            if status == "cohort_bound":
+                return 2
+            return 3  # superseded
+
+        ranked = sorted(rows, key=lambda r: (_version_tier(r), float(r["rank"])))
+        picked = ranked[:k]
+
+        # Co-retrieve amending document if an 'amended' document (e.g. QĐ 2081 -> QĐ 554) was picked
+        picked_ids = {r["id"] for r in picked}
+        amending_nums = {
+            r["related_doc"].split("/")[0].strip()
+            for r in picked
+            if r["validity_status"] == "amended" and r["related_doc"]
+        }
+        if amending_nums:
+            for r in ranked[k:]:
+                if any(num in (r["doc_number"] or "") or num in r["title"] for num in amending_nums):
+                    if r["id"] not in picked_ids:
+                        picked = [r] + picked[:-1]
+                        picked_ids.add(r["id"])
+                        break
+
+        def _format_chunk_text(r: sqlite3.Row) -> str:
+            from quycheneu.versioning import extract_version_metadata
+
+            c_from, c_to = r["cohort_from"], r["cohort_to"]
+            doc_num = r["doc_number"] or r["title"]
+            vm = extract_version_metadata(r["title"])
+            if c_from is not None and c_to is not None:
+                if c_to < 90:
+                    ks = ", ".join(f"K{c}" for c in range(c_from, c_to + 1))
+                    cohort_info = f"Áp dụng cho khóa K{c_from}–K{c_to} ({ks})"
+                else:
+                    ks = ", ".join(f"K{c}" for c in range(c_from, 69))
+                    cohort_info = f"Áp dụng từ khóa K{c_from} trở đi ({ks})"
+                note_line = f"\n{vm.note}" if (vm.note and (target_cohort is not None or len(cohorts) > 1)) else ""
+                return f"[Văn bản: {doc_num} | {cohort_info}]{note_line}\n{r['text']}"
+            return r["text"]
+
         return [
-            Chunk(id=r["id"], doc_id=r["doc_id"], doc_title=r["title"], page=r["page"], text=r["text"],
-                  course=r["course"], kind=r["kind"], score=-float(r["rank"]), topic=r["topic"])
-            for r in rows
+            Chunk(
+                id=r["id"],
+                doc_id=r["doc_id"],
+                doc_title=r["title"],
+                page=r["page"],
+                text=_format_chunk_text(r),
+                course=r["course"],
+                kind=r["kind"],
+                score=-float(r["rank"]) + (100.0 if _version_tier(r) == 0 else 0.0),
+                topic=r["topic"],
+            )
+            for r in picked
         ]
 
-    def library_tree(self) -> list[sqlite3.Row]:
+    def detect_cohort_conflict(self, query: str) -> list[str]:
+        """Return distinct cohort-specific versions matching `query` when the query has multiple cohort regulations."""
+        terms = content_tokens(query)
+        if not terms:
+            return []
+        match = " OR ".join(f'"{t}"' for t in dict.fromkeys(terms))
+        rows = self.conn.execute(
+            "SELECT DISTINCT d.doc_number, d.title, d.cohort_from, d.cohort_to, d.validity_status "
+            "FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid JOIN documents d ON d.id = c.doc_id "
+            "WHERE chunks_fts MATCH ? AND d.active = 1 AND d.cohort_from IS NOT NULL "
+            "AND d.validity_status IN ('active', 'cohort_bound') "
+            "ORDER BY bm25(chunks_fts) LIMIT 12",
+            (match,),
+        ).fetchall()
+        has_old = any((r["cohort_to"] or 99) < 63 for r in rows)
+        has_current = any((r["cohort_from"] or 0) >= 63 and r["validity_status"] == "active" for r in rows)
+        if not (has_old and has_current):
+            return []
+        labels: list[str] = []
+        for r in rows:
+            c_from, c_to = r["cohort_from"], r["cohort_to"]
+            rng = f"K{c_from}–K{c_to}" if (c_to and c_to < 90) else f"từ K{c_from} trở đi"
+            tag = f"{r['doc_number'] or r['title']} ({rng})"
+            if tag not in labels:
+                labels.append(tag)
+        return labels
+
+    def library_tree(self, *, session_id: str | None = None) -> list[sqlite3.Row]:
         """One row per (document, topic) with semester and course, in reading order."""
         return self.conn.execute(
             "SELECT d.semester, d.course, d.title, d.kind, d.doc_type, c.topic, MIN(c.page) AS first_page, "
             "COUNT(*) AS chunks, MIN(c.id) AS first_chunk FROM documents d JOIN chunks c ON c.doc_id = d.id "
+            "WHERE d.active = 1 AND (d.session_id IS NULL OR d.session_id = ?) "
             "GROUP BY d.id, c.topic ORDER BY d.semester IS NULL, d.semester, d.course IS NULL, d.course, "
-            "d.title, first_chunk").fetchall()
+            "d.title, first_chunk",
+            (session_id or "",),
+        ).fetchall()
 
     def document_chunks(self, doc_id: int) -> list[Chunk]:
         rows = self.conn.execute(
@@ -205,8 +464,12 @@ class Database:
         return [Chunk(id=r["id"], doc_id=r["doc_id"], doc_title=r["title"], page=r["page"], text=r["text"],
                       course=r["course"], kind=r["kind"], topic=r["topic"]) for r in rows]
 
-    def courses(self) -> list[str]:
-        rows = self.conn.execute("SELECT DISTINCT course FROM documents WHERE course IS NOT NULL").fetchall()
+    def courses(self, *, session_id: str | None = None) -> list[str]:
+        rows = self.conn.execute(
+            "SELECT DISTINCT course FROM documents WHERE course IS NOT NULL AND active = 1 "
+            "AND (session_id IS NULL OR session_id = ?)",
+            (session_id or "",),
+        ).fetchall()
         return [r["course"] for r in rows]
 
     # ---- facts -----------------------------------------------------------------------
@@ -217,13 +480,15 @@ class Database:
         )
         self.conn.commit()
 
-    def all_facts(self) -> list[Fact]:
+    def all_facts(self, *, session_id: str | None = None) -> list[Fact]:
         rows = self.conn.execute(
-            "SELECT f.attribute, f.value, f.page, f.doc_id, d.title FROM facts f "
-            "JOIN documents d ON d.id = f.doc_id ORDER BY f.id"
+            "SELECT f.attribute, f.value, f.page, f.doc_id, d.title, d.validity_status FROM facts f "
+            "JOIN documents d ON d.id = f.doc_id "
+            "WHERE d.active = 1 AND (d.session_id IS NULL OR d.session_id = ?) ORDER BY f.id",
+            (session_id or "",),
         ).fetchall()
         return [Fact(attribute=r["attribute"], value=r["value"], doc_id=r["doc_id"], doc_title=r["title"],
-                     page=r["page"]) for r in rows]
+                     page=r["page"], validity_status=r["validity_status"] or "active") for r in rows]
 
     # ---- traces ----------------------------------------------------------------------
     def add_trace(self, row: dict) -> None:
@@ -250,3 +515,64 @@ class Database:
 
     def audit_log(self, limit: int = 50) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM audit ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
+    # ---- conversation memory ---------------------------------------------------------
+    def add_memory_turn(self, session_id: str, turn, *, max_turns: int = 5) -> None:
+        import json
+        from quycheneu.guardrails.pii import redact
+
+        self.conn.execute(
+            "INSERT INTO memory_turns (session_id, ts, question, resolved_question, answer, intent, path, citations) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                session_id,
+                turn.ts,
+                redact(turn.question),
+                redact(turn.resolved_question),
+                redact(turn.answer),
+                turn.intent,
+                turn.path,
+                json.dumps(turn.citations, ensure_ascii=False),
+            ),
+        )
+        self.conn.execute(
+            "DELETE FROM memory_turns WHERE session_id = ? AND id NOT IN "
+            "(SELECT id FROM memory_turns WHERE session_id = ? ORDER BY id DESC LIMIT ?)",
+            (session_id, session_id, max_turns),
+        )
+        self.conn.commit()
+
+    def load_memory_turns(self, session_id: str, limit: int = 5) -> list:
+        import json
+        from quycheneu.memory import Turn
+
+        rows = self.conn.execute(
+            "SELECT question, resolved_question, answer, intent, path, citations, ts "
+            "FROM memory_turns WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+            (session_id, limit),
+        ).fetchall()
+        return [
+            Turn(
+                question=r["question"],
+                resolved_question=r["resolved_question"],
+                answer=r["answer"],
+                intent=r["intent"],
+                path=r["path"],
+                citations=json.loads(r["citations"]),
+                ts=r["ts"],
+            )
+            for r in reversed(rows)
+        ]
+
+    def clear_memory_turns(self, session_id: str | None = None) -> None:
+        if session_id:
+            self.conn.execute("DELETE FROM memory_turns WHERE session_id = ?", (session_id,))
+        else:
+            self.conn.execute("DELETE FROM memory_turns")
+        self.conn.commit()
+
+    def list_memory_sessions(self) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT session_id, COUNT(*) AS turns, MAX(ts) AS last_ts "
+            "FROM memory_turns GROUP BY session_id ORDER BY last_ts DESC"
+        ).fetchall()

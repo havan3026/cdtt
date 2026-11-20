@@ -19,9 +19,15 @@ ROUTE_PATTERNS: dict[str, list[tuple[re.Pattern[str], float]]] = {
     "fetch_doc": [
         (re.compile(r"\b(give|send|show|open|fetch|download|get)\b[^?]*\b(certificate|marksheet|grade card|"
                     r"document|pdf|file|copy|transcript|id card)\b", _I), 3.0),
+        (re.compile(r"\b(gửi|mở|tải|tải xuống|lấy|xuất|download|cho\s+(?:tôi|mình|em)\s+(?:xem|xin|tải|lấy)|"
+                    r"xem\s+bản\s+gốc)\b[^?]*\b(file|tệp|tài liệu|văn bản|bản gốc|quy chế|quyết định|"
+                    r"quy định|công văn|thông tư|chỉ thị|kế hoạch|quy trình|hướng dẫn|đề án|"
+                    r"bảng điểm|chứng chỉ|pdf|docx)\b", _I), 3.5),
     ],
     "fact_lookup": [
-        (re.compile(r"\b(bao nhiêu|khi nào|mấy|ngày nào|số mấy|bao lâu|ở mức nào|bậc nào)\b", _I), 2.5),
+        (re.compile(r"\b(bao nhiêu|khi nào|mấy|ngày nào|năm nào|số mấy|bao lâu|ở mức nào|bậc nào|"
+                    r"trong khoảng nào|khoảng nào|điểm chữ nào|chữ gì|ký hiệu nào|ký hiệu gì|"
+                    r"chứng chỉ[^?]*nào|hành vi nào)\b", _I), 2.5),
         (re.compile(r"^\s*(when|which date|how many|where is|what(?:'s| is| was| are) my)\b", _I), 1.5),
         (re.compile(r"\b(exam|date|cgpa|sgpa|marks?|grade|deadline|expiry|expires?|expire|issued|"
                     r"roll number|score|result|hall)\b", _I), 1.5),
@@ -35,13 +41,15 @@ ROUTE_PATTERNS: dict[str, list[tuple[re.Pattern[str], float]]] = {
                     r"come up)\b", _I), 3.0),
     ],
     "connect": [
+        (re.compile(r"\b(văn bản nào|quyết định nào|quy chế nào)\b[^?]*\b(sửa đổi|bổ sung|thay thế|liên quan|áp dụng cho)\b", _I), 3.0),
+        (re.compile(r"\b(liên kết giữa|mối quan hệ giữa|kết nối giữa|sửa đổi bổ sung cho|thay thế cho văn bản)\b", _I), 3.0),
         (re.compile(r"\b(which|what)\b[^?]*\b(skills?|courses?|projects?|certificates?|certifications?|topics?)\b"
                     r"[^?]*\b(used|use|apply|applied|relates?|related|connect\w*|link\w*|in my projects)\b", _I), 3.0),
         (re.compile(r"\b(where have i used|in common|overlap|link between|connection between)\b", _I), 3.0),
     ],
     "explain": [
         (re.compile(r"\b(giải thích|trình bày|nêu rõ|như thế nào|thế nào|trường hợp nào|gồm những gì|"
-                    r"điều kiện)\b", _I), 2.0),
+                    r"điều kiện|căn cứ nào)\b", _I), 2.0),
         (re.compile(r"^\s*(explain|describe|define|summari[sz]e|what (?:is|are) (?!my\b)|how (?:does|do)|why)",
                     _I), 2.0),
         (re.compile(r"\b(concept|algorithm|meaning of)\b", _I), 0.5),

@@ -1,14 +1,177 @@
-"""Trích xuất các sự kiện có cấu trúc (Key: Value) từ hồ sơ cá nhân để phục vụ nhánh trả lời nhanh System 1."""
+"""Trích xuất các sự kiện định lượng có cấu trúc (Key: Value) phục vụ nhánh trả lời nhanh System 1.
+
+- Với tài liệu cá nhân (`kind='personal'`): trích các dòng dạng `Thuộc tính: Giá trị`.
+- Với tài liệu quy chế hiện hành (`kind='library'`, `validity_status='active'`): trích các quy định
+  định lượng/phân loại chuẩn trực tiếp từ văn bản gốc bằng các mẫu ngữ pháp quy chế tiếng Việt.
+"""
 
 from __future__ import annotations
 
 import re
 
+_I = re.IGNORECASE
 _LINE = re.compile(r"^\s*(?:[-*•]\s*)?(?P<key>[^\W\d_][\w ()/&.,'-]{1,60}?)\s*[:=]\s*(?P<value>\S.{0,200})$")
 _MD = re.compile(r"[*_`#>]")
 
+# Các mẫu trích xuất quy định định lượng trực tiếp từ văn bản quy chế hiện hành
+_REG_RULES: list[tuple[re.Pattern[str], str, callable]] = [
+    # 1. Số hiệu quyết định ban hành quy chế đào tạo đại học
+    (
+        re.compile(
+            r"Số:\s*(\d+\s*/\s*QĐ-ĐHKTQD).{0,80}?năm\s*(20\d{2}).{0,160}?"
+            r"(Quy chế đào tạo trình độ đại học)", _I
+        ),
+        "Quy chế đào tạo trình độ đại học của NEU ban hành theo quyết định số mấy",
+        lambda m: f"Quyết định số {re.sub(r'\s+', '', m.group(1))} năm {m.group(2)}",
+    ),
+    # 2. Số giờ tối thiểu của 1 tín chỉ
+    (
+        re.compile(
+            r"một tín chỉ yêu cầu[^.]{0,30}?(\d+\s*giờ\s*giảng[^.]{0,80}?\d+\s*giờ\s*thực hành[^.]*)", _I
+        ),
+        "Một tín chỉ yêu cầu tối thiểu bao nhiêu giờ giảng lý thuyết và giờ thực hành thí nghiệm thảo luận",
+        lambda m: f"Tối thiểu {m.group(1).strip()}",
+    ),
+    # 3. Ký hiệu điểm R (miễn học và công nhận tín chỉ)
+    (
+        re.compile(r"\b(R)\s*:\s*(Điểm học phần được miễn học và công nhận tín chỉ)", _I),
+        "Điểm học phần được miễn học và công nhận tín chỉ ký hiệu bằng chữ gì",
+        lambda m: f"Ký hiệu chữ {m.group(1)} ({m.group(2)})",
+    ),
+    # 4. Ký hiệu điểm HT (chưa hoàn thiện do hoãn thi, kiểm tra)
+    (
+        re.compile(r"\b(HT)\s*:\s*(Điểm chưa hoàn thiện do được phép hoãn thi,?\s*kiểm tra)", _I),
+        "Điểm chưa hoàn thiện do được phép hoãn thi kiểm tra có ý nghĩa gì và dùng ký hiệu nào",
+        lambda m: f"Ký hiệu {m.group(1)}: {m.group(2)}",
+    ),
+    # 5. Quy đổi thang điểm 10 sang điểm chữ (từ 9,0 đến 10 -> A+, ...)
+    (
+        re.compile(
+            r"Từ\s+(9[.,]0)\s+đến\s+(10)\s+(A\+)(?:\s+(\d[.,]\d))?", _I
+        ),
+        "Điểm từ 9,0 đến 10 trên thang điểm 10 tương ứng với điểm chữ nào",
+        lambda m: f"Điểm chữ {m.group(3)}" + (f" (thang điểm 4: {m.group(4)})" if m.group(4) else ""),
+    ),
+    # 6. Xếp loại tốt nghiệp Xuất sắc / Giỏi / Khá / Trung bình
+    (
+        re.compile(r"từ\s+(3[.,]60)\s+đến\s+(4[.,]00)\s*:\s*(Xuất sắc)", _I),
+        "Sinh viên tốt nghiệp xếp loại Xuất sắc điểm trung bình tích lũy toàn khóa trong khoảng nào",
+        lambda m: f"Từ {m.group(1)} đến {m.group(2)} (thang điểm 4)",
+    ),
+    (
+        re.compile(r"từ\s+(3[.,]20)\s+đến\s+(3[.,]59)\s*:\s*(Giỏi)", _I),
+        "Xếp loại tốt nghiệp Giỏi điểm trung bình tích lũy toàn khóa trong khoảng nào",
+        lambda m: f"Từ {m.group(1)} đến {m.group(2)} (thang điểm 4)",
+    ),
+    (
+        re.compile(r"từ\s+(2[.,]50)\s+đến\s+(3[.,]19)\s*:\s*(Khá)", _I),
+        "Xếp loại tốt nghiệp Khá điểm trung bình tích lũy toàn khóa trong khoảng nào",
+        lambda m: f"Từ {m.group(1)} đến {m.group(2)} (thang điểm 4)",
+    ),
+    (
+        re.compile(r"từ\s+(2[.,]00)\s+đến\s+(2[.,]49)\s*:\s*(Trung bình)", _I),
+        "Xếp loại tốt nghiệp Trung bình điểm trung bình tích lũy toàn khóa trong khoảng nào",
+        lambda m: f"Từ {m.group(1)} đến {m.group(2)} (thang điểm 4)",
+    ),
+    # 7. Cảnh báo học tập sinh viên năm thứ nhất
+    (
+        re.compile(r"dưới\s+(1[.,]2\d?)[^.;]{0,70}?năm\s+thứ\s+nhất", _I),
+        "Sinh viên năm thứ nhất bị cảnh báo học tập khi điểm trung bình tích lũy dưới bao nhiêu",
+        lambda m: f"Dưới {m.group(1)} (theo thang điểm 4)",
+    ),
+    # 8. Thời gian xin hoãn xét tốt nghiệp tối đa
+    (
+        re.compile(r"hoãn xét tốt nghiệp[^.]{0,120}?(06\s*tháng|6\s*tháng)", _I),
+        "Sinh viên được xin hoãn xét tốt nghiệp tối đa bao lâu",
+        lambda m: f"Tối đa {m.group(1)}",
+    ),
+    # 9. Khối lượng tích lũy để đăng ký thực tập tốt nghiệp
+    (
+        re.compile(
+            r"(?:thực tập tốt nghiệp[^.]{0,120}?(75%)|(75%)[^.]{0,120}?thực tập tốt nghiệp)", _I
+        ),
+        "Sinh viên cần tích lũy bao nhiêu phần trăm khối lượng chương trình để đăng ký thực tập tốt nghiệp",
+        lambda m: f"Từ {m.group(1) or m.group(2)} khối lượng chương trình đào tạo trở lên",
+    ),
+    # 10. Khối lượng tối đa được công nhận, chuyển đổi tín chỉ từ cơ sở đào tạo khác
+    (
+        re.compile(
+            r"không vượt quá\s+(50%)[^.]{0,100}?khối lượng học tập tối thiểu", _I
+        ),
+        "Khối lượng tối đa được công nhận chuyển đổi tín chỉ từ cơ sở đào tạo khác không vượt quá bao nhiêu phần trăm",
+        lambda m: f"Không vượt quá {m.group(1)} khối lượng học tập tối thiểu của chương trình đào tạo",
+    ),
+    # 11. Thời điểm đăng ký học chương trình thứ hai sớm nhất
+    (
+        re.compile(r"đăng ký học chương trình thứ hai sớm nhất[^.]{0,80}?(năm thứ hai)", _I),
+        "Sinh viên được đăng ký học chương trình thứ hai sớm nhất khi nào",
+        lambda m: f"Sớm nhất khi đã được xếp trình độ {m.group(1)}",
+    ),
+    # 12. Thời gian đăng ký học phần muộn nhất trước học kỳ
+    (
+        re.compile(r"đăng ký học[^.]{0,70}?muộn nhất\s+(4\s*tuần)\s+trước[^.]*bắt đầu học kỳ", _I),
+        "Thời gian đăng ký học phần theo thông báo của Đại học muộn nhất bao lâu trước khi bắt đầu học kỳ",
+        lambda m: f"Muộn nhất {m.group(1)} trước thời điểm bắt đầu học kỳ",
+    ),
+    # 13. Chứng chỉ TOEFL iBT Home Edition không được chấp nhận (QĐ 604)
+    (
+        re.compile(
+            r"Không chấp nhận chứng chỉ\s+(TOEFL iBT Home Edition)[^.]{0,90}?sau ngày\s+(\d{2}/\d{2}/\d{4})",
+            _I,
+        ),
+        "Chứng chỉ tiếng Anh quốc tế TOEFL iBT Home Edition không được chấp nhận cấp sau ngày nào",
+        lambda m: f"Chứng chỉ {m.group(1)} cấp sau ngày {m.group(2)} không được chấp nhận (có hiệu lực năm 2024)",
+    ),
+    # 14. Quy mô lớp Lecture và Seminar (QĐ 317)
+    (
+        re.compile(
+            r"quy mô không quá\s+(300\s*sinh viên)[^.]{0,80}?lớp Seminar[^.]{0,50}?(từ\s*20\s*đến\s*30\s*sinh viên)",
+            _I,
+        ),
+        "Mô hình Lecture Seminar lớp Lecture quy mô tối đa bao nhiêu sinh viên và lớp Seminar bao nhiêu sinh viên",
+        lambda m: f"Lớp Lecture quy mô không quá {m.group(1)}; lớp Seminar quy mô {m.group(2)}",
+    ),
+    # 15. Mức độ trùng lặp vi phạm liêm chính học thuật (QĐ 1786)
+    (
+        re.compile(
+            r"Mức độ trùng lặp[^.]{0,90}?trên\s+(25%)[^.]{0,90}?liêm chính học thuật", _I
+        ),
+        "Mức độ trùng lặp nội dung sản phẩm học thuật trên bao nhiêu phần trăm bị coi là vi phạm liêm chính học thuật",
+        lambda m: f"Trên {m.group(1)} nội dung của toàn bộ sản phẩm",
+    ),
+    # 16. Hành vi bị đình chỉ thi (Quy định thi KTHP)
+    (
+        re.compile(r"Đình chỉ thi\s*:\s*([^.]{20,240}thi hộ[^.]{0,160})", _I),
+        "Hành vi nào trong kỳ thi kết thúc học phần bị đình chỉ thi",
+        lambda m: m.group(1).strip(),
+    ),
+]
 
-def extract_facts(pages: list[tuple[int, str]]) -> list[tuple[int, str, str]]:
+
+def extract_regulation_facts(pages: list[tuple[int, str]]) -> list[tuple[int, str, str]]:
+    """Trích xuất các sự kiện định lượng chuẩn trực tiếp từ nội dung văn bản quy chế hiện hành."""
+    facts: list[tuple[int, str, str]] = []
+    seen_attrs: set[str] = set()
+    for page, text in pages:
+        flat = re.sub(r"\s+", " ", text)
+        for pattern, attr, fmt in _REG_RULES:
+            if attr in seen_attrs:
+                continue
+            m = pattern.search(flat)
+            if m:
+                facts.append((page, attr, fmt(m)))
+                seen_attrs.add(attr)
+    return facts
+
+
+def extract_facts(pages: list[tuple[int, str]], *, kind: str = "personal",
+                  validity_status: str = "active") -> list[tuple[int, str, str]]:
+    if kind == "library":
+        # Chỉ trích vào bảng tra nhanh System 1 đối với văn bản đang có hiệu lực hoặc còn hiệu lực một phần
+        if validity_status not in ("active", "amended"):
+            return []
+        return extract_regulation_facts(pages)
+
     facts: list[tuple[int, str, str]] = []
     for page, text in pages:
         for raw in text.splitlines():

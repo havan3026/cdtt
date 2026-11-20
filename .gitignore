@@ -31,6 +31,7 @@ node_modules/
 .ruff_cache/
 *.egg-info/
 evals/results/
+experiments/results/
 /data-demo/
 /quycheneu-demo/
 
@@ -38,3 +39,4 @@ evals/results/
 docs/SYNOPSIS.md
 docs/synopsis/
 docs/*.zip
+*.zip

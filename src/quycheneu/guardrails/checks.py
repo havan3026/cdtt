@@ -107,10 +107,15 @@ def check_grounding(answer: str, chunks: list[Chunk], grounder: Grounder | None 
 
 
 def check_pii(answer: str, question: str) -> tuple[str, GuardVerdict]:
-    allowed = requested_pii_kinds(question)
-    leaked = [m for m in find_pii(answer) if m.kind not in allowed]
+    """G3: Luôn ẩn PII cá nhân (SĐT riêng, email cá nhân, CCCD, MSSV...); chỉ giữ liên hệ công vụ chính thức.
+
+    Không cho phép mở khóa PII cá nhân chỉ vì người dùng trực tiếp yêu cầu trong `question`.
+    """
+    leaked = find_pii(answer, include_official=False)
     if not leaked:
         return answer, GuardVerdict("pii", passed=True, score=0.0, detail="no unrequested PII")
     kinds = sorted({m.kind for m in leaked})
-    return redact(answer, keep=allowed), GuardVerdict("pii", passed=False, score=float(len(leaked)),
-                                                      detail=f"redacted: {', '.join(kinds)}")
+    asked = requested_pii_kinds(question)
+    note = f" (blocked direct request for: {', '.join(sorted(asked & set(kinds)))})" if (asked & set(kinds)) else ""
+    return redact(answer), GuardVerdict("pii", passed=False, score=float(len(leaked)),
+                                        detail=f"redacted: {', '.join(kinds)}{note}")

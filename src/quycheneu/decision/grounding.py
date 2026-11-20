@@ -70,8 +70,14 @@ def split_sentences(text: str) -> list[str]:
 
 
 # ---- signals -------------------------------------------------------------------------------
+_VI_CONNECTIVES = frozenset({
+    "sự", "khác", "biệt", "giữa", "so", "với", "đối", "thì", "mà", "còn", "nhưng",
+    "đó", "này", "theo", "như", "sau", "gồm", "chia", "làm", "cụ", "thể", "hai",
+})
+
+
 def lexical_coverage(claim: str, evidence: list[str]) -> float:
-    claim_toks = norm_set(claim)
+    claim_toks = norm_set(claim) - {t[:5] for t in _VI_CONNECTIVES}
     if not claim_toks:
         return 1.0
     return len(claim_toks & norm_set("\n".join(evidence))) / len(claim_toks)

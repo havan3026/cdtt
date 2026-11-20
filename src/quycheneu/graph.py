@@ -1,15 +1,13 @@
-"""A small, deterministic knowledge graph of the student's library.
+"""Đồ thị tri thức (Knowledge Graph) tất định cho Học vụ NEU & thư viện tài liệu.
 
-Built from what quycheneu already knows, with no LLM, so it is reproducible and works offline:
+Xây dựng trực tiếp từ tài liệu và 7 siêu dữ liệu phiên bản trong SQLite (không cần LLM, chạy offline):
 
+    Document –is_version_of→ Regulation –replaces/replaced_by/amends/amended_by→ Regulation
+    Regulation –applies_to→ Cohort      Regulation –regulates→ Concept
     Semester –has_course→ Course –has_document→ Document –covers→ Topic
-    Course –teaches→ Skill        Project –uses→ Skill        Certification –proves→ Skill
-    Exam –for→ Course             Document –mentions→ Skill   (other documents)
+    Course –teaches→ Skill · Project –uses→ Skill · Certification –proves→ Skill
 
-Skills come from an extendable vocabulary (SKILLS). Every edge keeps the document and page it came
-from, so answers built on the graph still cite pages. `lookup()` turns a connection question
-("Which skills from my DBMS course have I used in projects?") into short, cited facts that the
-System-2 agent uses as evidence.
+Mọi cạnh đều lưu tên tài liệu và số trang nguồn để câu trả lời từ đồ thị luôn có trích dẫn chính xác.
 """
 
 from __future__ import annotations
@@ -19,7 +17,26 @@ from dataclasses import dataclass, field
 
 from quycheneu.storage import Database
 
-# canonical skill -> regex of ways it is written (case-insensitive)
+# Khái niệm / chuyên đề Học vụ NEU (dùng liên kết văn bản quy chế theo chủ đề)
+ACADEMIC_CONCEPTS: dict[str, str] = {
+    "Xếp loại tốt nghiệp": r"\b(xếp loại tốt nghiệp|hạng tốt nghiệp)\b",
+    "Chuẩn đầu ra ngoại ngữ": r"\b(chuẩn đầu ra ngoại ngữ|chuẩn ngoại ngữ|khung năng lực ngoại ngữ|toefl|ielts|toeic)\b",
+    "Chuyển đổi tín chỉ": r"\b(chuyển đổi tín chỉ|công nhận kết quả học tập|ects|acca)\b",
+    "Học bổng khuyến khích học tập": r"\b(học bổng khuyến khích|học bổng kkht|xét,?\s*cấp học bổng)\b",
+    "Cảnh báo học tập": r"\b(cảnh báo học tập|buộc thôi học)\b",
+    "Liêm chính học thuật": r"\b(liêm chính học thuật|đạo văn|mức độ trùng lặp)\b",
+    "Thi kết thúc học phần": r"\b(thi kết thúc học phần|đình chỉ thi|phòng thi|phúc khảo)\b",
+    "Điểm rèn luyện": r"\b(điểm rèn luyện|kết quả rèn luyện|đrl)\b",
+    "Chương trình thứ hai": r"\b(chương trình thứ hai|học cùng lúc hai chương trình)\b",
+    "Thực tập tốt nghiệp": r"\b(thực tập tốt nghiệp|khóa luận tốt nghiệp|chuyên đề tốt nghiệp)\b",
+    "Chương trình AEP": r"\b(aep|tiên tiến|chất lượng cao|pohe)\b",
+    "Đào tạo Thạc sĩ": r"\b(thạc sĩ|luận văn thạc sĩ|cao học|lvths)\b",
+    "Mô hình Lecture/Seminar": r"\b(lecture|seminar)\b",
+    "Tuyển sinh đại học": r"\b(tuyển sinh|đề án tuyển sinh|xét tuyển)\b",
+}
+_CONCEPT_RE = {name: re.compile(pattern, re.IGNORECASE) for name, pattern in ACADEMIC_CONCEPTS.items()}
+
+# canonical skill -> regex of ways it is written (case-insensitive, giữ tương thích tài liệu tiếng Anh)
 SKILLS: dict[str, str] = {
     "Python": r"\bpython\b",
     "FastAPI": r"\bfastapi\b",
@@ -56,16 +73,31 @@ CREATE TABLE IF NOT EXISTS edges (
 """
 
 TYPE_WORDS = {
-    "Project": r"\bprojects?\b",
-    "Certification": r"\b(certificates?|certifications?|certified)\b",
-    "Exam": r"\bexams?\b",
-    "Skill": r"\bskills?\b",
-    "Topic": r"\btopics?\b",
+    "Project": r"\b(projects?|đồ án|khóa luận)\b",
+    "Certification": r"\b(certificates?|certifications?|certified|chứng chỉ)\b",
+    "Exam": r"\b(exams?|kỳ thi|lịch thi)\b",
+    "Skill": r"\b(skills?|kỹ năng)\b",
+    "Topic": r"\b(topics?|chủ đề|mục lục)\b",
+    "Regulation": r"\b(quy chế|quyết định|quy định|văn bản|thông tư|công văn|sửa đổi|thay thế|bổ sung)\b",
+    "Cohort": r"\b(khóa\s*k?\d{2}|k\d{2})\b",
+}
+
+_REL_LABELS_VI = {
+    "replaces": "thay thế",
+    "replaced_by": "bị thay thế bởi",
+    "amends": "sửa đổi, bổ sung",
+    "amended_by": "được sửa đổi, bổ sung bởi",
+    "applies_to": "áp dụng cho",
+    "regulates": "quy định về",
 }
 
 
 def find_skills(text: str) -> list[str]:
     return [name for name, rx in _SKILL_RE.items() if rx.search(text)]
+
+
+def find_concepts(text: str) -> list[str]:
+    return [name for name, rx in _CONCEPT_RE.items() if rx.search(text)]
 
 
 @dataclass
@@ -90,12 +122,45 @@ class KnowledgeGraph:
                           (src, rel, dst, doc, page))
 
     def rebuild(self) -> dict[str, int]:
-        """Recompute the whole graph from documents, chunks and facts. Returns entity counts per type."""
+        """Recompute the whole graph from active global documents, chunks and facts. Returns entity counts per type."""
         self.conn.execute("DELETE FROM edges")
         self.conn.execute("DELETE FROM entities")
+
+        # 1. Cạnh phiên bản văn bản quy chế NEU: Regulation, Cohort, và quan hệ sửa đổi/thay thế
+        doc_reg_map: dict[str, int] = {}
+        doc_rows = self.conn.execute(
+            "SELECT title, doc_number, cohort_from, cohort_to, relation_type, related_doc "
+            "FROM documents WHERE active = 1 AND session_id IS NULL ORDER BY id"
+        ).fetchall()
+        for d in doc_rows:
+            doc_ent = self._entity("Document", d["title"])
+            doc_num = (d["doc_number"] or "").strip()
+            if doc_num:
+                reg_ent = self._entity("Regulation", doc_num)
+                doc_reg_map[d["title"]] = reg_ent
+                self._edge(doc_ent, "is_version_of", reg_ent, d["title"], 1)
+                c_from, c_to = d["cohort_from"], d["cohort_to"]
+                if c_from is not None or c_to is not None:
+                    if c_from and c_to and c_to < 90:
+                        c_label = f"K{c_from}" if c_from == c_to else f"K{c_from}–K{c_to}"
+                    elif c_from:
+                        c_label = f"Từ K{c_from} trở đi"
+                    else:
+                        c_label = f"Đến K{c_to}"
+                    self._edge(reg_ent, "applies_to", self._entity("Cohort", c_label), d["title"], 1)
+                rel_type = (d["relation_type"] or "").strip()
+                related = (d["related_doc"] or "").strip()
+                if rel_type and related:
+                    for part in related.split(","):
+                        target_name = re.sub(r"\s*\([^)]*\)", "", part).strip()
+                        if target_name:
+                            self._edge(reg_ent, rel_type, self._entity("Regulation", target_name), d["title"], 1)
+
+        # 2. Cạnh cấu trúc thư viện, khái niệm Học vụ NEU & kỹ năng từ các đoạn văn bản
         rows = self.conn.execute(
             "SELECT c.page, c.text, c.topic, d.title, d.course, d.semester, d.doc_type FROM chunks c "
-            "JOIN documents d ON d.id = c.doc_id ORDER BY c.id").fetchall()
+            "JOIN documents d ON d.id = c.doc_id "
+            "WHERE d.active = 1 AND d.session_id IS NULL ORDER BY c.id").fetchall()
         for r in rows:
             doc = self._entity("Document", r["title"])
             course = self._entity("Course", r["course"]) if r["course"] else None
@@ -109,7 +174,11 @@ class KnowledgeGraph:
                 self._edge(doc, "covers", topic, r["title"], r["page"])
                 if course:
                     self._edge(course, "covers", topic, r["title"], r["page"])
-            skills = find_skills(f"{r['topic'] or ''}\n{r['text']}")
+            chunk_blob = f"{r['topic'] or ''}\n{r['text']}"
+            reg_owner = doc_reg_map.get(r["title"], doc)
+            for concept in find_concepts(chunk_blob):
+                self._edge(reg_owner, "regulates", self._entity("Concept", concept), r["title"], r["page"])
+            skills = find_skills(chunk_blob)
             if not skills:
                 continue
             if r["doc_type"] == "project" and r["topic"]:
@@ -184,12 +253,74 @@ class KnowledgeGraph:
         return out
 
     def lookup(self, question: str) -> list[GraphFact]:
+        from quycheneu.versioning import detect_cohorts
+
         q = question.lower()
         courses = [c for c in self.names("Course") if re.search(rf"\b{re.escape(c.lower())}\b", q)]
         types = {t for t, rx in TYPE_WORDS.items() if re.search(rx, q)}
         skills = [s for s in self.names("Skill")
                   if _SKILL_RE.get(s, re.compile(re.escape(s), re.IGNORECASE)).search(q)]
+        concepts = [c for c in self.names("Concept")
+                    if _CONCEPT_RE.get(c, re.compile(re.escape(c), re.IGNORECASE)).search(q)]
         facts: list[GraphFact] = []
+
+        # 1. Tra cứu quan hệ sửa đổi/thay thế/hiệu lực của văn bản quy chế NEU được nêu trong câu hỏi
+        mentioned_regs: list[str] = []
+        for reg in self.names("Regulation"):
+            code = reg.split("/")[0].strip()
+            if reg.lower() in q or (code.isdigit() and len(code) >= 2 and re.search(rf"(?<!\d)0*{int(code)}(?!\d)", q)):
+                mentioned_regs.append(reg)
+        for reg in mentioned_regs[:4]:
+            rels: list[str] = []
+            refs: set[str] = set()
+            for direction, rel, other, ref in self.neighbors(reg):
+                if rel in ("replaces", "replaced_by", "amends", "amended_by", "applies_to"):
+                    target_clean = other.split(": ", 1)[-1]
+                    vi_rel = _REL_LABELS_VI.get(rel, rel)
+                    if direction == "out":
+                        rels.append(f"{vi_rel} {target_clean}")
+                    else:
+                        rels.append(f"được {target_clean} {vi_rel}")
+                    refs.add(ref)
+            if rels:
+                facts.append(GraphFact(f"Văn bản {reg}: {'; '.join(dict.fromkeys(rels))}.", sorted(refs)[:6]))
+
+        # 2. Tra cứu các văn bản áp dụng cho khóa cụ thể (K60, K61, K66...)
+        q_cohorts = detect_cohorts(question)
+        if q_cohorts and ("Regulation" in types or "Cohort" in types):
+            applies = self.related("Regulation", "applies_to")
+            for c_num in q_cohorts:
+                matched_regs, refs = [], set()
+                for reg, targets in applies.items():
+                    for rng, rset in targets.items():
+                        m_rng = re.search(r"K(\d{2})[–-]K(\d{2})", rng)
+                        m_open = re.search(r"Từ K(\d{2})", rng)
+                        m_single = re.fullmatch(r"K(\d{2})", rng)
+                        hit = (
+                            (m_rng and int(m_rng.group(1)) <= c_num <= int(m_rng.group(2)))
+                            or (m_open and c_num >= int(m_open.group(1)))
+                            or (m_single and c_num == int(m_single.group(1)))
+                        )
+                        if hit:
+                            matched_regs.append(f"{reg} ({rng})")
+                            refs |= rset
+                if matched_regs:
+                    facts.append(GraphFact(
+                        f"Các văn bản quy chế áp dụng cho khóa K{c_num}: {', '.join(sorted(matched_regs))}.",
+                        sorted(refs)[:6],
+                    ))
+
+        # 3. Tra cứu các văn bản quy chế cùng điều chỉnh một chuyên đề/khái niệm học vụ NEU
+        if concepts and ("Regulation" in types or not skills):
+            regulates = self.related("Regulation", "regulates")
+            for concept in concepts[:3]:
+                owners = {reg: t[concept] for reg, t in regulates.items() if concept in t}
+                if owners:
+                    refs = sorted({r for rs in owners.values() for r in rs})[:6]
+                    facts.append(GraphFact(
+                        f"Chuyên đề '{concept}' được quy định tại các văn bản: {', '.join(sorted(owners)[:8])}.",
+                        refs,
+                    ))
 
         uses = self.related("Project", "uses")
         if "Project" in types:

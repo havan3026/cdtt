@@ -1,0 +1,83 @@
+[
+  {
+    "unit": "Phòng Quản lý Đào tạo (Đại học Kinh tế Quốc dân - NEU)",
+    "emails": ["qldt@neu.edu.vn", "daotao@neu.edu.vn", "tuyensinh@neu.edu.vn", "tuyensinhchinhquy@neu.edu.vn", "tuyensinhchinhsuy@neu.edu.vn"],
+    "phones": ["(024) 36280280", "02436280280"],
+    "website": "https://daotao.neu.edu.vn",
+    "address": "Tầng 2, Tòa nhà A1, 207 Giải Phóng, Hai Bà Trưng, Hà Nội",
+    "source": "Cổng thông tin Phòng Quản lý Đào tạo NEU & Đề án tuyển sinh ĐHCQ",
+    "updated_at": "2025-06-03"
+  },
+  {
+    "unit": "Phòng Công tác chính trị và Quản lý sinh viên (NEU)",
+    "emails": ["ctsv@neu.edu.vn", "ctctqlsv@neu.edu.vn"],
+    "phones": ["(024) 36280280"],
+    "website": "https://ctctqlsv.neu.edu.vn",
+    "address": "Tầng 1, Tòa nhà A1, 207 Giải Phóng, Hai Bà Trưng, Hà Nội",
+    "source": "Cổng thông tin Đại học Kinh tế Quốc dân (neu.edu.vn)",
+    "updated_at": "2025-06-03"
+  },
+  {
+    "unit": "Viện Đào tạo Tiên tiến, Chất lượng cao và POHE (AEP - NEU)",
+    "emails": ["aep@neu.edu.vn", "tuyensinhaep@neu.edu.vn"],
+    "phones": ["(024) 36280280"],
+    "website": "https://aep.neu.edu.vn",
+    "address": "Tòa nhà A1, 207 Giải Phóng, Hai Bà Trưng, Hà Nội",
+    "source": "Quy định đào tạo AEP & Cổng thông tin AEP NEU",
+    "updated_at": "2025-06-03"
+  },
+  {
+    "unit": "Trung tâm Đào tạo từ xa (NEU)",
+    "emails": ["dttx@neu.edu.vn"],
+    "phones": ["(024) 36280280"],
+    "website": "https://neu.edu.vn",
+    "address": "207 Giải Phóng, Hai Bà Trưng, Hà Nội",
+    "source": "Đề án tuyển sinh đại học NEU",
+    "updated_at": "2025-06-03"
+  },
+  {
+    "unit": "Viện Đào tạo Sau đại học (NEU)",
+    "emails": ["sdh@neu.edu.vn"],
+    "phones": ["(024) 36280280"],
+    "website": "https://sdh.neu.edu.vn",
+    "address": "Tòa nhà A1, 207 Giải Phóng, Hai Bà Trưng, Hà Nội",
+    "source": "Cổng thông tin Đào tạo Sau đại học NEU",
+    "updated_at": "2025-06-03"
+  },
+  {
+    "unit": "Phòng Khảo thí và Đảm bảo chất lượng giáo dục (NEU)",
+    "emails": ["khaothi@neu.edu.vn"],
+    "phones": ["(024) 36280280"],
+    "website": "https://neu.edu.vn",
+    "address": "Tòa nhà A1, 207 Giải Phóng, Hai Bà Trưng, Hà Nội",
+    "source": "Quy định tổ chức thi kết thúc học phần (QĐ 830/QĐ-ĐHKTQD)",
+    "updated_at": "2025-06-03"
+  },
+  {
+    "unit": "Phòng Tài chính - Kế toán (Học phí & Lệ phí - NEU)",
+    "emails": ["tckt@neu.edu.vn"],
+    "phones": ["(024) 36280280"],
+    "website": "https://neu.edu.vn",
+    "address": "Tòa nhà A1, 207 Giải Phóng, Hai Bà Trưng, Hà Nội",
+    "source": "Cổng thông tin Đại học Kinh tế Quốc dân (neu.edu.vn)",
+    "updated_at": "2025-06-03"
+  },
+  {
+    "unit": "Phòng Thanh tra - Pháp chế (Liêm chính học thuật - NEU)",
+    "emails": ["thanhtra@neu.edu.vn"],
+    "phones": ["(024) 36280280"],
+    "website": "https://neu.edu.vn",
+    "address": "Tòa nhà A1, 207 Giải Phóng, Hai Bà Trưng, Hà Nội",
+    "source": "Quy định Liêm chính học thuật (QĐ 1786/QĐ-ĐHKTQD)",
+    "updated_at": "2025-06-03"
+  },
+  {
+    "unit": "Vụ Giáo dục Đại học - Bộ Giáo dục và Đào tạo (Hỗ trợ xét tuyển)",
+    "emails": ["hotroxettuyencdspvadh@moet.gov.vn"],
+    "phones": ["(024) 39740333"],
+    "website": "https://moet.gov.vn",
+    "address": "35 Đại Cồ Việt, Hai Bà Trưng, Hà Nội",
+    "source": "Công văn số 2457/BGDĐT-GDĐH ngày 19/05/2025",
+    "updated_at": "2025-05-19"
+  }
+]

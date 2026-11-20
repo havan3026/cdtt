@@ -1,5 +1,5 @@
 {
-  "description": "Văn bản quy chế học vụ NEU dùng để đánh giá (quycheneu eval --data evals/data_neu).",
+  "description": "Bộ 42 văn bản quy chế & quản lý giáo dục NEU dùng cho demo và đánh giá (quycheneu eval --data evals/data).",
   "files": [
     {
       "path": "library/qd712_quy_che_dao_tao_dai_hoc_2025.docx",
