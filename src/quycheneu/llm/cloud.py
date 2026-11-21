@@ -46,7 +46,7 @@ class GeminiReasoner:
             raise LLMUnavailableError(
                 "Chưa cấu hình khóa API cho Google Gemini (QUYCHENEU_API_KEY hoặc GEMINI_API_KEY)."
             )
-        gen_cfg: dict = {"temperature": 0.0, "maxOutputTokens": 256 if json_mode else 700}
+        gen_cfg: dict = {"temperature": 0.0, "maxOutputTokens": 1024 if json_mode else 4096}
         if json_mode:
             gen_cfg["responseMimeType"] = "application/json"
         payload = {
@@ -154,7 +154,7 @@ class GroqReasoner:
                 {"role": "user", "content": user},
             ],
             "temperature": 0.0,
-            "max_tokens": 256 if json_mode else 700,
+            "max_tokens": 512 if json_mode else 1500,
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
