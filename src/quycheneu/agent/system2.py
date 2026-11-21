@@ -304,9 +304,13 @@ class System2Agent:
         return {"filters": {}, "step": s["step"] + 1}
 
     def _tools(self, s: AgentState) -> AgentState:
+        from quycheneu.versioning import detect_cohorts
+
         chunks = sorted(s["pool"].values(), key=lambda c: -c.score)[: s["k"] + 2]
         session_id = s.get("session_id")
-        if "facts_lookup" in s["extra_tools"]:
+        cohort = s.get("cohort")
+        cohorts = [cohort] if cohort is not None else detect_cohorts(s["question"])
+        if "facts_lookup" in s["extra_tools"] and not (any(c < 63 for c in cohorts) or len(cohorts) > 1):
             with s["tracer"].span("s2.tool.facts_lookup") as span:
                 facts = top_facts(s["question"], self.db.all_facts(session_id=session_id))
                 chunks = [Chunk(id=-100 - i, doc_id=f.doc_id, doc_title=f.doc_title, page=f.page,

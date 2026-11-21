@@ -97,7 +97,8 @@ _ANAPHORA = re.compile(
     r"|\b(?:quyết định|quy chế|quy định|văn bản|chứng chỉ|trường hợp|điều kiện|thủ tục|hồ sơ|hình thức|hành vi|khoản|điều)"
     r"\s+trên(?!\s+(?:\d|bao\s+nhiêu|mấy|hệ\s+thống|cổng|trang|thang|hệ|web|mạng|psc|uis))\b"
     r"|\b(?:kỳ|học kỳ|năm)\s+(?:đó|ấy|nêu trên|vừa nêu|vừa rồi)\b"
-    r"|\b(?:nêu trên|vừa nêu|vừa rồi|ở trên|bên trên|phía trên|như vậy|như thế|đó thì|"
+    r"|\b(?:nêu trên|vừa nêu|vừa rồi|ở trên(?!\s+(?:hệ\s+thống|cổng|trang|web|mạng|trường|psc|uis))|"
+    r"bên trên|phía trên|như vậy|như thế(?!\s+nào)|đó thì|"
     r"cái đó|cái này|việc đó|việc này|nó có|nó được|nó bị|nó là|nó mất|nó cần)\b"
     r"|\b(?:that|this|those|these)\s+(?:course|document|certificate|exam|rule|decision|grade|semester|case)\b",
     _I,
@@ -311,10 +312,11 @@ def _novel_topic_tokens(question: str, prev_question: str) -> list[str]:
 
 def _topic_tokens(text: str) -> set[str]:
     """Salient non-noise tokens used to measure cross-turn topic overlap."""
+    cleaned = _GENERIC_FOLLOWUP_PHRASES.sub(" ", text)
     return {
         tok
-        for tok in content_tokens(text)
-        if tok not in _QUESTION_NOISE and tok not in {"sinh", "viên", "trường", "neu", "đại"} and not tok.isdigit()
+        for tok in content_tokens(cleaned)
+        if tok not in _GENERIC_FOLLOWUP_TOKENS and not tok.isdigit()
     }
 
 

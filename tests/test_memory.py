@@ -244,6 +244,8 @@ def test_casual_prefix_topic_shift_not_polluted():
         "xe buýt số mấy qua trường",
         "đổi lớp kiểu gì",
         "điểm rèn luyện loại xuất sắc?",
+        "k65 xếp loại tốt nghiệp như thế nào",
+        "thủ tục xin nghỉ học tạm thời như thế nào",
     ):
         r_u = mem_ng2.resolve(unrelated)
         assert not r_u.is_followup, f"Expected standalone for {unrelated!r}, got: {r_u.resolved!r}"

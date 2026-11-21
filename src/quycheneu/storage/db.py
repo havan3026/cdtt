@@ -100,7 +100,7 @@ STOPWORDS = frozenset({
     "describe",
     "là", "của", "và", "có", "các", "những", "một", "cho", "được", "trong", "khi",
     "nào", "gì", "thế", "bao", "nhiêu", "không", "tôi", "bạn", "thì",
-    "em", "mình", "tớ", "muốn", "biết", "vậy", "nhỉ", "nhé", "ơi", "ạ",
+    "em", "mình", "tớ", "muốn", "biết", "vậy", "nhỉ", "nhé", "ơi", "ạ", "còn", "sao",
 })
 
 
@@ -341,6 +341,10 @@ class Database:
              ('"học cùng lúc hai chương trình"', '"chương trình thứ hai"', '"văn bằng 2"')),
             (("nghỉ tạm", "tạm nghỉ", "tạm dừng học", "bảo lưu"),
              ('"nghỉ học tạm thời"', '"bảo lưu kết quả"')),
+            (("chuyển trường",),
+             ('"chuyển trường (chuyển đến)"', '"chuyển trường (chuyển đi)"', '"phòng 211"')),
+            (("chuyển ngành",),
+             ('"chuyển ngành chương trình đào tạo"', '"phòng 211"')),
             (("đầu ra tiếng anh", "đầu ra ngoại ngữ", "chứng chỉ tiếng anh"),
              ('"chuẩn đầu ra ngoại ngữ"', '"chuẩn đầu ra tiếng anh"', '"khung năng lực ngoại ngữ"')),
             (("đầu ra tin học", "chứng chỉ tin học", "mos", "ic3"),
@@ -477,9 +481,31 @@ class Database:
                     return 0
                 return 1
 
+            # 5. Văn bản hành chính nội bộ / chuyên ngành hẹp của Bộ GD&ĐT (TTHC nội bộ 1709, CSDL 1645,
+            #    Chuẩn CTĐT Môi trường 2333, Lưu trữ hồ sơ TT 08, Tư vấn học đường TT 18)
+            if any(k in title_l for k in ("qd_1709", "qd_1645", "qd-2333", "thong_tu_08", "thong_tu_18")):
+                if any(
+                    k in q_lower
+                    for k in (
+                        "1709", "1645", "2333", "thông tư 08", "thông tư 18", "hành chính nội bộ",
+                        "cơ sở dữ liệu", "dữ liệu mở", "môi trường", "lưu trữ", "tư vấn học đường",
+                        "công tác xã hội",
+                    )
+                ):
+                    return 0
+                return 1
+
             return 0
 
-        ranked = sorted(rows, key=lambda r: (_version_tier(r), _audience_penalty(r), float(r["rank"])))
+        q_term_set = set(terms)
+
+        def _title_rank(r: sqlite3.Row) -> float:
+            """Boost documents whose title directly matches the query's core topic tokens."""
+            title_toks = set(content_tokens((r["title"] or "").replace("_", " ").replace(".", " ")))
+            common = len(q_term_set & title_toks)
+            return float(r["rank"]) - (3.5 * common if common >= 2 else (1.5 if common == 1 and len(q_term_set) <= 2 else 0.0))
+
+        ranked = sorted(rows, key=lambda r: (_version_tier(r), _audience_penalty(r), _title_rank(r)))
         picked = ranked[:k]
 
         # Co-retrieve amending document if an 'amended' document (e.g. QĐ 2081 -> QĐ 554) was picked
