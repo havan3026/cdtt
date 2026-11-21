@@ -354,6 +354,8 @@ class Database:
              ('"liêm chính học thuật"', '"mức độ trùng lặp"')),
             (("liên lạc", "số máy", "tổng đài"),
              ('"liên hệ"', '"điện thoại"', '"email"')),
+            (("học phí",),
+             ('"học phí đại học chính quy"', '"18 triệu đồng"', '"25 triệu đồng"', '"lộ trình tăng học phí"')),
         )
         if "xếp loại" in q_lower and "tốt nghiệp" in q_lower:
             parts.extend(['"hạng tốt nghiệp"', '"điểm trung bình"', '"xuất sắc"'])

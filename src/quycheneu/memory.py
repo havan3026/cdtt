@@ -73,6 +73,7 @@ _SUBJECT_ANCHOR = re.compile(
     r"liêm chính|điểm|lớp|ngoại ngữ|thực tập|lecture|seminar|toefl|ielts|acca|ects|"
     r"chuyển trường|chuyển ngành|bảo lưu|nghỉ học|thôi học|hoãn thi|thi bổ sung|phúc khảo|"
     r"văn bằng|mật khẩu|học lại|cảnh báo|đình chỉ|thủ tục|hồ sơ|qua môn|trượt môn|đạt môn|xếp loại|"
+    r"học phí|lệ phí|chi phí|chỉ tiêu|tài chính|ký túc xá|bảo hiểm|"
     r"cgpa|sgpa|exam|course|semester|certificate|marksheet|transcript|project|skill)\b",
     _I,
 )
@@ -163,7 +164,18 @@ def is_followup_question(question: str, turns: list[Turn]) -> bool:
     if not turns:
         return False
     q = question.strip()
-    if _FOLLOWUP_PREFIX.search(q) or _FOLLOWUP_SUFFIX.search(q) or _ANAPHORA.search(q):
+    if _ANAPHORA.search(q):
+        return True
+    # Detect explicit topic shift even when introduced with casual "thế còn ..." / "còn ...":
+    # e.g. Turn 1 "điều kiện tốt nghiệp là gì" -> Turn 2 "thế còn học phí bao nhiêu" (new subject + complete question)
+    if _FOLLOWUP_PREFIX.search(q) or _FOLLOWUP_SUFFIX.search(q):
+        subj_matches = [m.group(0).lower() for m in _SUBJECT_ANCHOR.finditer(q)]
+        if subj_matches and _COMPLETE_Q.search(q) and not _SHORT_PRONOUN.search(q):
+            prev_low = turns[-1].resolved_question.lower()
+            slot = _find_slot(q)
+            same_slot_group = bool(slot and _find_slot_in_group(turns[-1].resolved_question, slot[0]))
+            if not same_slot_group and all(s not in prev_low for s in subj_matches):
+                return False
         return True
     toks = content_tokens(q)
     if len(toks) <= 8 and _SHORT_PRONOUN.search(q):
