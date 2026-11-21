@@ -125,7 +125,8 @@ _SUBJECT_ANCHOR = re.compile(
     r"lecture|seminar|toefl|ielts|toeic|aptis|vstep|acca|ects|mos|ic3|turnitin|"
     r"chuyển trường|chuyển ngành|chuyển đổi|công nhận kết quả|bảo lưu|nghỉ học|tạm dừng|thôi học|đuổi học|tiếp nhận|"
     r"văn bằng|bằng tốt nghiệp|bảng điểm|giấy chứng nhận|một cửa|cửa số 10|mật khẩu|tài khoản|psc|uis|"
-    r"học lại|học cải thiện|học vượt|học ghép|học cùng lúc|hai chương trình|chương trình thứ\s+(?:hai|2)|song bằng|liên thông|"
+    r"học lại|học cải thiện|học vượt|học ghép|học cùng lúc|hai chương trình|chương trình thứ\s+(?:hai|2)|"
+    r"ngành\s*(?:2|hai|thứ\s+(?:2|hai))|(?:2|hai)\s+ngành|song bằng|song ngành|liên thông|"
     r"đăng ký học(?:\s+phần)?|đăng ký tín chỉ|rút học phần|hủy học phần|thời khóa biểu|kế hoạch đào tạo|"
     r"học phần\s+(?:tiên quyết|tương đương|thay thế|bắt buộc|tự chọn|học trước)|"
     r"cảnh báo|kỷ luật|qua môn|trượt môn|rớt môn|nợ môn|đạt môn|tạch môn|miễn học|miễn thi|"
@@ -175,6 +176,7 @@ _GENERIC_FOLLOWUP_PHRASES = re.compile(
     r"\b(?:điều kiện|trường hợp|thủ tục|hồ sơ|giấy tờ|thời gian|thời hạn|hạn nộp|hết hạn|"
     r"giải quyết|liên hệ|liên lạc|chuyên viên|cán bộ|phụ trách|đăng ký|kiểm tra|tra cứu|"
     r"xác nhận|bổ sung|gia hạn|hiệu lực|ban hành|bắt đầu|kết thúc|kéo dài|nộp muộn|"
+    r"nộp đơn|mẫu đơn|làm đơn|viết đơn|hoàn thành|"
     r"bị phạt|quy định|quy chế|quyết định|yêu cầu|tiêu chuẩn|đối tượng|phạm vi|hình thức|"
     r"xử lý|áp dụng|chấp nhận|bắt buộc|kết quả|thông tin|tài liệu|văn bản|sinh viên|"
     r"nhà trường|đại học|lệ phí|chi phí|xếp loại|tối đa|tối thiểu|điện thoại)\b",
@@ -186,8 +188,13 @@ _GENERIC_FOLLOWUP_TOKENS = _QUESTION_NOISE | frozenset({
     "email", "mail", "hotline", "tuần", "đợt", "file", "cấp", "xét", "tính", "trừ", "cộng",
     "đạt", "trở", "sau", "trước", "đầu", "cuối", "giữa", "muộn", "trễ", "phạt", "duyệt",
     "chậm", "thiếu", "vượt", "hưởng", "hủy", "rút", "chuyển", "lấy", "tải", "miễn", "thi",
-    "trường",
+    "trường", "xong",
 })
+_GREETING_OR_ACK = re.compile(
+    r"^\s*(?:xin\s+chào|chào(?:\s+(?:bạn|ad|admin|trợ\s+lý))?|hello|hi|hey|"
+    r"cảm\s+ơn(?:\s+(?:bạn|nhiều|ad|nhé|ạ))?|thanks?(?:\s+you)?|ok(?:e|ay)?|được\s+rồi)\s*[!.?]*\s*$",
+    _I,
+)
 _WH_COMPLETE_Q = re.compile(
     r"\b(?:bao nhiêu|bao giờ|khi nào|lúc nào|đợt nào|ngày nào|năm nào|tháng nào|tuần nào|"
     r"bao lâu|mấy\s+(?:giờ|tín chỉ|tuần|tháng|năm|lần|buổi|kỳ|học kỳ|điểm|môn|bậc|mức|loại|hạng|trăm|triệu)|"
@@ -312,10 +319,18 @@ def _topic_tokens(text: str) -> set[str]:
 
 
 def is_followup_question(question: str, turns: list[Turn]) -> bool:
-    """Fast System-1 check (< 0.1 ms): True iff `question` relies on prior conversation context."""
+    """Fast System-1 check (< 0.1 ms): True iff `question` genuinely relies on prior conversation context.
+
+    Precision-first design: standalone Vietnamese student questions come from an unbounded set of
+    topics and informal phrasing ("đăng kí ngành 2", "bảo lưu kiểu gì", "làm khóa luận"...),
+    whereas genuine follow-ups belong to a small closed set of linguistic signals (anaphora,
+    elaboration markers, contrasting slots, conditional/elliptical predicates, or zero-topic fragments).
+    """
     if not turns:
         return False
     q = question.strip()
+    if _GREETING_OR_ACK.search(q):
+        return False
     prev_q = turns[-1].resolved_question
     prev_low = prev_q.lower()
 
@@ -323,76 +338,58 @@ def is_followup_question(question: str, turns: list[Turn]) -> bool:
     if _ANAPHORA.search(q) or _ELABORATION_PREFIX.search(q) or _ELABORATION_SUFFIX.search(q):
         return True
 
-    has_pronoun = bool(_SHORT_PRONOUN.search(q))
+    toks = content_tokens(q)
+    if len(toks) <= 8 and _SHORT_PRONOUN.search(q):
+        return True
+
     has_complete_q = bool(_COMPLETE_Q.search(q))
     has_elliptical_yn = bool(_ELLIPTICAL_YN.search(q))
     subj_matches = [m.group(0).lower() for m in _SUBJECT_ANCHOR.finditer(q)]
+    has_new_subject = bool(subj_matches) and any(s not in prev_low for s in subj_matches)
     slot = _find_slot(q)
-    same_slot_group = bool(slot and _find_slot_in_group(prev_q, slot[0]))
+    old_slot_val = _find_slot_in_group(prev_q, slot[0]) if slot else None
+    contrasting_slot = bool(slot and old_slot_val and old_slot_val.lower() != slot[1].lower())
+    novel_toks = _novel_topic_tokens(q, prev_q)
 
-    def _is_self_contained_topic_shift() -> bool:
-        if has_pronoun or has_elliptical_yn:
+    # 2. Elliptical Yes/No whose target noun was elided ("nộp muộn có bị phạt không?", "bị cảnh báo có được xét không?")
+    if has_elliptical_yn:
+        return True
+
+    # 3. Conditional "what if" follow-up without its own complete predicate ("thế còn nếu bị kỷ luật thì sao?")
+    if _CONDITIONAL_FOLLOWUP.search(q) and not has_complete_q:
+        return True
+
+    # 4. Contrasting slot value in the SAME paradigm as Turn 1 (e.g. "Thế còn loại Giỏi thì sao?",
+    #    "Còn năm thứ hai?", "Thế còn chuyên đề thực tập thì sao?", "Còn tin học thì sao?").
+    if contrasting_slot:
+        if has_new_subject and has_complete_q:
             return False
-        has_new_subject = bool(subj_matches) and any(s not in prev_low for s in subj_matches)
-        if has_new_subject:
-            # New domain subject + complete question predicate (e.g. "thế còn bao giờ mới được làm khóa luận")
-            if has_complete_q:
-                return True
-            # Elliptical "thế còn <new_subject> thì sao?" is also a topic shift unless both turns
-            # share a slot paradigm (e.g. "tiếng Anh" -> "tin học", "khóa luận" -> "chuyên đề thực tập")
-            # or it is a conditional "what if" follow-up ("thế còn nếu bị kỷ luật thì sao?").
-            if not same_slot_group and not _CONDITIONAL_FOLLOWUP.search(q):
-                return True
-            return False
-        # Same subject restated with a complete question (e.g. T1 "học phí trường bao nhiêu vậy" ->
-        # T2 "thế còn đóng học phí ở đâu?") needs no query stitching unless a program qualifier was omitted.
-        if subj_matches and has_complete_q and not same_slot_group and not _has_omitted_program_qualifier(prev_q, q):
+        if not has_complete_q:
             return True
-        # Open-domain fallback for topics outside _SUBJECT_ANCHOR (e.g. "thế còn thư viện mở cửa mấy giờ?")
-        if (
-            not subj_matches
-            and not same_slot_group
-            and _WH_COMPLETE_Q.search(q)
-            and not _CONTRAST_SUFFIX.search(q)
-            and len(_novel_topic_tokens(q, prev_q)) >= 2
-        ):
+        if not subj_matches and not novel_toks:
             return True
         return False
 
-    # 2. Conversational transition prefix ("thế còn ...", "còn ...", "vậy thì ...") or contrast suffix ("... thì sao?")
-    if _TRANSITION_PREFIX.search(q) or _CONTRAST_SUFFIX.search(q):
-        if _is_self_contained_topic_shift():
-            return False
-        return True
-
-    # 3. No transition prefix/suffix: short questions with pronouns rely on prior turn
-    toks = content_tokens(q)
-    if len(toks) <= 8 and has_pronoun:
-        return True
-
-    # 4. Self-contained new-topic check (runs BEFORE short-length fallback so short new-topic
-    #    queries like "bảo lưu kiểu gì", "thạc sĩ kiểu gì", "bảo lưu?", "học bổng?" NEVER get
-    #    polluted by an unrelated prior turn).
-    if _is_self_contained_topic_shift():
+    # 5. Any NEW topic — either an explicit domain subject not in Turn 1 OR ANY novel substantive
+    #    token outside generic follow-up vocabulary ("ngành 2", "khóa luận", "thạc sĩ", "bảo lưu",
+    #    "thư viện", "câu lạc bộ", "cấm thi"...) -> NEVER glue Turn 1 onto a new topic.
+    if has_new_subject or novel_toks:
         return False
 
-    # 5. Complete question with explicit subject (e.g. "bao nhiêu điểm thì được học bổng", "4.3 có qua môn không")
-    if has_complete_q and not has_elliptical_yn and subj_matches and not _has_omitted_program_qualifier(prev_q, q):
+    # 6. Same domain subject restated (no novel topic words): only rewrite when elliptical
+    #    (e.g. "Thế còn học phí năm 2026 thì sao?") or omitting Turn 1's specialized program qualifier.
+    if subj_matches:
+        if _TRANSITION_PREFIX.search(q) and _has_omitted_program_qualifier(prev_q, q):
+            return True
+        if not has_complete_q and (_TRANSITION_PREFIX.search(q) or _CONTRAST_SUFFIX.search(q)):
+            return True
         return False
 
-    # 6. Very short elliptical fragments without a new subject ("Loại Giỏi?", "Mất bao lâu?", "Ở đâu?", "Đóng kiểu gì?")
-    if len(toks) <= 3:
-        return True
-
-    # 7. Short/medium question with NO explicit subject anchor (e.g. "Trường hợp nào thì bị giảm đi một mức?",
-    #    "Nộp hồ sơ ở đâu?", "Đăng ký ở đâu?", "Cần những giấy tờ gì?", "Bị cảnh báo có được xét không?")
-    if len(toks) <= 8 and not subj_matches:
-        return True
-
-    # 8. Short contrasting slot question without a full question structure, e.g. "Sinh viên năm thứ hai?"
-    if len(toks) <= 4 and not has_complete_q and same_slot_group:
-        return True
-    return False
+    # 7. Zero domain subjects AND zero novel topic tokens -> pure subject-less ellipsis
+    #    (e.g. "Trường hợp nào thì bị giảm đi một mức?", "Nộp hồ sơ ở đâu?", "Đăng ký ở đâu?",
+    #    "Thời gian giải quyết mất bao lâu?", "Cần bao nhiêu điểm?", "Đóng kiểu gì?",
+    #    "Thế còn loại Giỏi thì sao?" when Turn 1 had no rank slot).
+    return True
 
 
 def _extract_anchor_terms(last: Turn, current_q: str, *, include_answer_entities: bool = False) -> list[str]:
@@ -516,14 +513,16 @@ class ConversationMemory:
 
         if not is_followup_question(q, self.turns):
             # Pass compact LLM context only when both turns genuinely share the same domain topic
-            # (avoids false overlap from shared syllables like "học" in "học phí" vs "học bổng" or "làm mới").
+            # (avoids leaking prior answers when Turn 2 switches to a new domain subject or only
+            # shares generic tokens/ranks like "điểm xuất sắc").
             cur_subjs = {m.group(0).lower() for m in _SUBJECT_ANCHOR.finditer(q)}
             last_subjs = {m.group(0).lower() for m in _SUBJECT_ANCHOR.finditer(last.resolved_question)}
+            has_new_subj = bool(cur_subjs) and not (cur_subjs & last_subjs)
             cur_toks = _topic_tokens(q)
             last_toks = _topic_tokens(last.resolved_question)
             common_toks = cur_toks & last_toks
             overlap = len(common_toks) / max(len(cur_toks), 1) if cur_toks else 0.0
-            same_topic = bool(cur_subjs & last_subjs) or (len(common_toks) >= 2 and overlap >= 0.5)
+            same_topic = bool(cur_subjs & last_subjs) or (not has_new_subj and len(common_toks) >= 2 and overlap >= 0.5)
             ctx = self._format_context(limit=1) if same_topic else ""
             cohort_tag = f", khóa K{active_cohort}" if active_cohort else ""
             return MemoryResolution(

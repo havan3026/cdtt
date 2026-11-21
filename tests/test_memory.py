@@ -227,6 +227,28 @@ def test_casual_prefix_topic_shift_not_polluted():
     assert "học phí" in r_how_pay.resolved.lower()
     assert "vậy" not in r_how_pay.resolved.lower()
 
+    # Greetings / acknowledgments MUST NOT get prior topic glued onto them
+    for ack in ("Cảm ơn bạn", "Xin chào", "ok"):
+        r_ack = mem.resolve(ack)
+        assert not r_ack.is_followup, f"Greeting/ack {ack!r} must not trigger follow-up: {r_ack.resolved!r}"
+
+    # Regression: T1 "điểm bao nhiêu được xuất sắc" -> T2 "thế điều kiện gì để được đăng ký ngành 2"
+    # and unseen slang/open-domain short topics MUST NEVER inherit Turn 1
+    mem_ng2 = ConversationMemory(max_turns=5)
+    q_xs = "điểm bao nhiêu được xuất sắc"
+    mem_ng2.record(q_xs, q_xs, Answer(text="Từ 3,60 đến 4,00 [1].", intent="fact_lookup", path="S2"))
+    for unrelated in (
+        "thế điều kiện gì để được đăng ký ngành 2",
+        "ra trường cần mấy chứng chỉ",
+        "nghỉ mấy buổi thì bị cấm thi",
+        "xe buýt số mấy qua trường",
+        "đổi lớp kiểu gì",
+        "điểm rèn luyện loại xuất sắc?",
+    ):
+        r_u = mem_ng2.resolve(unrelated)
+        assert not r_u.is_followup, f"Expected standalone for {unrelated!r}, got: {r_u.resolved!r}"
+        assert r_u.context_summary == ""
+
 
 def test_contextual_followups_and_slot_paradigms():
     """Verify generic-noun follow-ups, conditional follow-ups, and capstone/program/grad_req slot substitutions."""
