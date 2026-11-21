@@ -284,10 +284,14 @@
 
     const badgeClass = data.path === "S1" ? "badge-s1" : (data.path === "BLOCKED" ? "badge-blocked" : "badge-s2");
     const badgeLabel = data.path === "S1" ? "⚡ Hệ thống 1 (nhanh)" : (data.path === "BLOCKED" ? "🛡️ Đã chặn G1" : "🧠 Hệ thống 2 (Agent)");
+    const confHtml = data.path === "S2" && data.grounding_score != null
+      ? `<span>bám nguồn: ${(data.grounding_score * 100).toFixed(0)}%</span>` +
+        `<span>định tuyến: ${(data.confidence * 100).toFixed(0)}%</span>`
+      : `<span>tin cậy S1: ${(data.confidence * 100).toFixed(0)}%</span>`;
     html += `<div class="msg-meta">` +
       `<span class="badge ${badgeClass}">${badgeLabel}</span>` +
       `<span>ý định: <code>${esc(data.intent)}</code></span>` +
-      `<span>tin cậy: ${(data.confidence * 100).toFixed(0)}%</span>` +
+      confHtml +
       `<span>${data.latency_ms} ms</span>` +
       `<span>LLM: ${data.llm_calls} lần</span>` +
       `</div>`;

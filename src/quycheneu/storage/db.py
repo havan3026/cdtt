@@ -372,6 +372,17 @@ class Database:
         )
         if "xếp loại" in q_lower and "tốt nghiệp" in q_lower:
             parts.extend(['"hạng tốt nghiệp"', '"điểm trung bình"', '"xuất sắc"'])
+        if "điều kiện" in q_lower and "tốt nghiệp" in q_lower:
+            parts.extend([
+                '"được xét và công nhận tốt nghiệp"', '"đủ các điều kiện sau"',
+                '"tích lũy đủ học phần"', '"chuẩn đầu ra ngoại ngữ"', '"giáo dục quốc phòng"',
+            ])
+        if "tín chỉ" in q_lower and "học bổng" in q_lower:
+            parts.extend([
+                '"tổng số tín chỉ"', '"15 tín chỉ"', '"12 tín chỉ"',
+                '"lớn hơn hoặc bằng 15 tín chỉ"', '"lớn hơn hoặc bằng 12 tín chỉ"',
+                '"đăng ký theo học"', '"năm thứ nhất"',
+            ])
         for triggers, expansions in synonym_rules:
             if any(tr in q_lower for tr in triggers):
                 parts.extend(expansions)

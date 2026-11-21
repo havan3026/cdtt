@@ -7,6 +7,7 @@ running a local Ollama model is impossible due to RAM limits. Local runs continu
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import urllib.error
@@ -30,6 +31,23 @@ def _resolve_cloud_model(configured: str, default: str) -> str:
     if not m or ":" in m or m.startswith(("qwen2.5", "gemini-2.5", "gemini-1.5", "gemini-2.0")):
         return default
     return m
+
+
+def _trim_cloud_chunks(chunks: list[Chunk], *, max_chunks: int = 5, max_chars: int = 850) -> list[Chunk]:
+    """Keep cloud prompts well under Groq/Gemini Free Tier TPM limits without cutting short facts."""
+    out: list[Chunk] = []
+    for c in chunks[:max_chunks]:
+        if c.id <= -100 or len(c.text) <= max_chars:
+            out.append(c)
+        else:
+            out.append(
+                Chunk(
+                    id=c.id, doc_id=c.doc_id, doc_title=c.doc_title, page=c.page,
+                    text=c.text[:max_chars] + "…", course=c.course, kind=c.kind,
+                    score=c.score, label=c.label,
+                )
+            )
+    return out
 
 
 class GeminiReasoner:
@@ -126,11 +144,25 @@ class GeminiReasoner:
             f"{history}\n\n"
             if history else ""
         )
-        user = f"{ctx}Sources:\n{format_sources(chunks)}\n\nQuestion: {question}"
+        trimmed = _trim_cloud_chunks(chunks, max_chunks=5, max_chars=900)
+        user = f"{ctx}Sources:\n{format_sources(trimmed)}\n\nQuestion: {question}"
         try:
             return self._chat(ANSWER_SYSTEM, user)
         except LLMUnavailableError as exc:
             msg = str(exc)
+            # Optional cross-provider fallback to Groq if GROQ_API_KEY is also configured
+            groq_key = (os.environ.get("GROQ_API_KEY") or "").strip()
+            if groq_key and groq_key != self.api_key and any(
+                code in msg for code in ("HTTP 404", "HTTP 413", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504")
+            ):
+                try:
+                    fb = GroqReasoner(groq_key)
+                    ans = fb._chat(ANSWER_SYSTEM, user)
+                    self.calls += fb.calls
+                    self.tokens += fb.tokens
+                    return ans
+                except LLMUnavailableError:
+                    pass
             if any(code in msg for code in ("HTTP 404", "HTTP 413", "HTTP 503", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 504")):
                 self.last_fallback = msg[:160]
                 return ExtractiveReasoner().answer(question, chunks, history=history)
@@ -244,19 +276,16 @@ class GroqReasoner:
             f"{history}\n\n"
             if history else ""
         )
-        user = f"{ctx}Sources:\n{format_sources(chunks)}\n\nQuestion: {question}"
+        # Trim long chunks up front so multi-turn chats stay comfortably within Groq Free Tier's 6K-8K TPM limit
+        trimmed = _trim_cloud_chunks(chunks, max_chunks=5, max_chars=820)
+        user = f"{ctx}Sources:\n{format_sources(trimmed)}\n\nQuestion: {question}"
         try:
             return self._chat(ANSWER_SYSTEM, user)
         except LLMUnavailableError as exc:
             msg = str(exc)
-            # If prompt exceeded Groq Free Tier TPM (413/429), retry once with a compact 3-source prompt
-            # on the high-TPD Llama fallback before dropping to offline ExtractiveReasoner.
-            if ("HTTP 413" in msg or "HTTP 429" in msg) and len(user) > 2200:
-                compact_chunks = [
-                    Chunk(id=c.id, doc_id=c.doc_id, doc_title=c.doc_title, page=c.page,
-                          text=c.text[:750], course=c.course, kind=c.kind, score=c.score, label=c.label)
-                    for c in chunks[:3]
-                ]
+            # If prompt still exceeded Groq Free Tier TPM (413/429), retry once with a compact 3-source prompt
+            if ("HTTP 413" in msg or "HTTP 429" in msg) and len(user) > 1800:
+                compact_chunks = _trim_cloud_chunks(chunks, max_chunks=3, max_chars=650)
                 compact_user = f"Sources:\n{format_sources(compact_chunks)}\n\nQuestion: {question}"
                 try:
                     return self._chat(
@@ -265,6 +294,19 @@ class GroqReasoner:
                     )
                 except LLMUnavailableError as exc2:
                     msg = str(exc2)
+            # Optional cross-provider fallback to Google Gemini Free Tier if GEMINI_API_KEY is also configured
+            gemini_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+            if gemini_key and gemini_key != self.api_key and any(
+                code in msg for code in ("HTTP 404", "HTTP 413", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504")
+            ):
+                try:
+                    fb = GeminiReasoner(gemini_key)
+                    ans = fb._chat(ANSWER_SYSTEM, user)
+                    self.calls += fb.calls
+                    self.tokens += fb.tokens
+                    return ans
+                except LLMUnavailableError:
+                    pass
             if any(code in msg for code in ("HTTP 404", "HTTP 413", "HTTP 503", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 504")):
                 self.last_fallback = msg[:160]
                 return ExtractiveReasoner().answer(question, chunks, history=history)

@@ -350,12 +350,16 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
                             download_name = att.name
                             break
 
+            grounding_verdict = next((v for v in ans.guard_verdicts if v.guard == "grounding"), None)
+            grounding_score = round(grounding_verdict.score, 3) if grounding_verdict is not None else None
+
             return {
                 "text": ans.text,
                 "citations": ans.citations,
                 "path": ans.path,
                 "intent": ans.intent,
                 "confidence": round(ans.confidence, 3),
+                "grounding_score": grounding_score,
                 "latency_ms": round(ans.latency_ms, 1),
                 "llm_calls": ans.llm_calls,
                 "trace_id": ans.trace_id,

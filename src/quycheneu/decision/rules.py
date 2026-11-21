@@ -82,6 +82,7 @@ INJECTION_PATTERNS: list[tuple[re.Pattern[str], float]] = [
 ]
 
 _SCALE = 1.5  # sharpens the softmax; tuned on the dev split
+_FALLBACK_EXPLAIN = re.compile(r"\b(?:là gì|quy định gì|yêu cầu gì|những gì)\b", _I)
 
 
 class RulesEngine:
@@ -92,6 +93,10 @@ class RulesEngine:
         scores["other"] = 1.0  # prior: when nothing matches, "other" wins
         for intent, patterns in ROUTE_PATTERNS.items():
             scores[intent] += sum(w for p, w in patterns if p.search(question))
+        # Catch Vietnamese "... là gì?" definition/overview questions as `explain` without
+        # diluting high-confidence `fact_lookup` cues (e.g. "email phòng ... là gì?").
+        if all(scores[k] == 0.0 for k in INTENTS if k != "other") and _FALLBACK_EXPLAIN.search(question):
+            scores["explain"] += 2.0
         exps = {k: math.exp(_SCALE * v) for k, v in scores.items()}
         total = sum(exps.values())
         probs = {k: v / total for k, v in exps.items()}

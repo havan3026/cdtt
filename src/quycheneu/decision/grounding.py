@@ -78,15 +78,16 @@ _VI_CONNECTIVES = frozenset({
 })
 
 
-_SIG_NUM = re.compile(r"(?<!\w)\d{2,}(?:[.,]\d+)?|\d+[.,]\d+(?!\w)")
+_SIG_NUM = re.compile(r"(?<!\w)(?:\d{2,}(?:[.,]\d+)?|\d+[.,]\d+)(?!\w)")
+_ANY_NUM = re.compile(r"(?<!\w)\d+(?:[.,]\d+)?(?!\w)")
 
 
-def _norm_sig_nums(text: str) -> set[str]:
-    out: set[str] = set()
-    for m in _SIG_NUM.findall(text):
-        n = m.replace(",", ".")
-        out.add(n if "." in n else (n.lstrip("0") or "0"))
-    return out
+def _norm_num_val(raw: str) -> str:
+    s = raw.replace(",", ".")
+    try:
+        return f"{float(s):g}"
+    except ValueError:
+        return s.lstrip("0") or "0"
 
 
 def lexical_coverage(claim: str, evidence: list[str]) -> float:
@@ -94,10 +95,11 @@ def lexical_coverage(claim: str, evidence: list[str]) -> float:
     if not claim_toks:
         return 1.0
     ev_joined = "\n".join(evidence)
-    # Reject hallucinated multi-digit numbers / decimals (e.g. "28 triệu đến 35 triệu") absent from evidence
-    c_nums = _norm_sig_nums(claim)
+    # Reject hallucinated multi-digit numbers / decimals (e.g. "28 triệu đến 35 triệu") absent from evidence,
+    # while normalizing decimal/leading-zero formatting ("3,60" == "3.6", "4,00" == "4", "03" == "3").
+    c_nums = {_norm_num_val(m) for m in _SIG_NUM.findall(claim)}
     if c_nums:
-        e_nums = _norm_sig_nums(ev_joined)
+        e_nums = {_norm_num_val(m) for m in _ANY_NUM.findall(ev_joined)}
         if not (c_nums <= e_nums):
             return 0.0
     return len(claim_toks & norm_set(ev_joined)) / len(claim_toks)
