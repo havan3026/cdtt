@@ -169,6 +169,44 @@ def test_student_shorthand_and_audience_ranking() -> None:
     assert a_pass.path == "S1" and "F" in a_pass.text and "Không đạt" in a_pass.text
     a_grade = app.orchestrator.handle("8.6 là điểm chữ gì")
     assert a_grade.path == "S1" and "**A**" in a_grade.text
+    a_chk_yes = app.orchestrator.handle("8.5 có được A không")
+    assert a_chk_yes.path == "S1" and "Đúng!" in a_chk_yes.text and "**A**" in a_chk_yes.text
+    a_chk_no = app.orchestrator.handle("8.4 có được A không")
+    assert a_chk_no.path == "S1" and "Chưa đúng" in a_chk_no.text and "**B+**" in a_chk_no.text
+
+    # Deterministic System-1 letter-grade conversion & pass/fail threshold lookup
+    for q_let, must_have in (
+        ("bao nhiêu điểm thì được A", ("8,5", "8,9", "4,0", "A+")),
+        ("bao nhiêu điểm thì được a", ("8,5", "8,9", "4,0")),
+        ("mấy điểm thì được A+", ("9,0", "10", "4,0")),
+        ("bao nhiêu điểm thì được B+", ("8,0", "8,4", "3,5")),
+        ("điểm C là từ mấy đến mấy điểm", ("5,5", "6,4", "2,0")),
+        ("bao nhiêu điểm thì bị F", ("4,5", "0,0", "không đạt")),
+        ("bao nhiêu điểm thì qua môn", ("4,5", "D", "F")),
+    ):
+        ans_l = app.orchestrator.handle(q_let)
+        assert ans_l.path == "S1", f"Expected S1 for {q_let!r}, got {ans_l.path}: {ans_l.text}"
+        assert ans_l.llm_calls == 0
+        for kw in must_have:
+            assert kw.lower() in ans_l.text.lower(), f"Missing {kw!r} in {ans_l.text!r} for {q_let!r}"
+        assert any("p.13" in c for c in ans_l.citations), f"Unexpected citation {ans_l.citations}"
+
+    # Must NOT hijack retake/procedure or legal clause queries onto letter-grade lookup
+    for non_grade_q in (
+        "điểm D có được học cải thiện không?",
+        "điểm F có phải học lại không?",
+        "điểm a khoản 1 điều 11 quy định gì?",
+    ):
+        a_ng = app.orchestrator.handle(non_grade_q)
+        assert not any(sp.name == "s1.grade_table" for sp in a_ng.trace), (
+            f"Unexpected s1.grade_table hijack for {non_grade_q!r}"
+        )
+
+    # Retrieval (BM25) for letter-grade queries must also surface QD_712 p.13 at top for S2
+    grade_hits = app.db.search("bao nhiêu điểm thì được A", k=5)
+    assert any("qd_712" in c.doc_title.lower() and c.page == 13 for c in grade_hits[:3]), (
+        f"Expected QD_712 p.13 in top 3 for letter grade query, got {[(c.doc_title, c.page) for c in grade_hits]}"
+    )
     app.db.close()
 
 

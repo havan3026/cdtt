@@ -318,6 +318,25 @@ def test_contextual_followups_and_slot_paradigms():
     assert not r_other_doc.is_followup
     assert "QD_712" not in r_other_doc.resolved
 
+    # 5. Letter-grade slot follow-ups ("bao nhiêu điểm thì được A" -> "còn B+ thì sao?" / "còn F thì sao?")
+    mem7 = ConversationMemory(max_turns=5)
+    q_doc = "tài liệu nào nói về việc tạm dừng học tập"
+    mem7.record(q_doc, q_doc, Answer(text="Nghỉ học tạm thời [1].", intent="other", path="S2"))
+    # Switching to "bao nhiêu điểm thì được A" MUST be standalone (not glued onto "tạm dừng học tập")
+    r_a = mem7.resolve("bao nhiêu điểm thì được A")
+    assert not r_a.is_followup, f"Expected standalone for letter grade query, got {r_a.resolved!r}"
+    mem7.record("bao nhiêu điểm thì được A", r_a.resolved, Answer(text="Từ 8,5 đến 8,9.", intent="fact_lookup", path="S1"))
+    for fq, expected_sub in (
+        ("còn A+ thì sao?", "được a+"),
+        ("còn B+ thì sao?", "được b+"),
+        ("còn B thì sao?", "được b"),
+        ("còn điểm C thì sao?", "được c"),
+        ("còn F thì sao?", "được f"),
+    ):
+        rf = mem7.resolve(fq)
+        assert rf.is_followup, f"Expected grade follow-up for {fq!r}, got {rf}"
+        assert expected_sub in rf.resolved.lower(), f"Expected {expected_sub!r} in {rf.resolved!r}"
+
 
 if __name__ == "__main__":
     import tempfile

@@ -208,7 +208,11 @@ class Orchestrator:
         resolved_tag = effective_q if (mem_res and mem_res.is_followup and effective_q != clean_q) else None
 
         if mode == "ours":
+            is_grade_table = False
             calc = self._classify_numeric_score(effective_q, active_cohort, tracer)
+            if calc is None:
+                calc = self._lookup_letter_grade(effective_q, active_cohort, tracer)
+                is_grade_table = calc is not None
             if calc is not None:
                 if guardrails:
                     with tracer.span("s1.guard.pii") as s:
@@ -217,9 +221,10 @@ class Orchestrator:
                         s["detail"] = p_verdict.detail
                 calc.guard_verdicts = verdicts + calc.guard_verdicts
                 calc.resolved_question = resolved_tag
-                calc.version_note = self._build_version_note(
-                    effective_q, active_cohort, memory, calc.text, citations=calc.citations
-                )
+                if not is_grade_table:
+                    calc.version_note = self._build_version_note(
+                        effective_q, active_cohort, memory, calc.text, citations=calc.citations
+                    )
                 if memory is not None:
                     memory.record(question, effective_q, calc)
                 return calc
@@ -466,10 +471,17 @@ class Orchestrator:
             )
 
         # 3. Quy đổi điểm học phần thang 10 -> điểm chữ & thang 4 (Điều 11, QĐ 712 p.13)
+        asked_letter_m = re.search(
+            r"\b(?:được|đạt|bị|là)\s+(?:điểm(?:\s+chữ)?\s+)?(a\+|b\+|c\+|d\+|[a-df])(?![\w+])",
+            q_low,
+        )
         if (
             0.0 <= score <= 10.0
-            and any(k in q_low for k in ("điểm chữ", "qua môn", "trượt môn", "đạt môn", "thang 4", "hệ 4", "quy đổi"))
-            and "tốt nghiệp" not in q_low
+            and (
+                any(k in q_low for k in ("điểm chữ", "qua môn", "trượt môn", "đạt môn", "thang 4", "hệ 4", "quy đổi"))
+                or asked_letter_m is not None
+            )
+            and not any(k in q_low for k in ("tốt nghiệp", "rèn luyện", "học bổng", "tòa nhà", "nhà a"))
         ):
             s1 = round(score, 1)
             if s1 >= 9.0:
@@ -491,9 +503,17 @@ class Orchestrator:
             else:
                 letter, gpa4, passed, rng = "F", "0,0", False, "dưới 4,5"
 
+            prefix = ""
+            if asked_letter_m is not None:
+                asked_g = asked_letter_m.group(1).upper()
+                if asked_g == letter:
+                    prefix = "Đúng! "
+                else:
+                    prefix = f"Chưa đúng (không phải điểm {asked_g}). "
+
             status = "Đạt (qua môn)" if passed else "Không đạt (trượt môn — cần thi lại/học lại)"
             text = (
-                f"Với điểm học phần **{_fmt(s1, 1)}** (thang điểm 10, khoảng {rng}), quy đổi theo Điều 11 "
+                f"{prefix}Với điểm học phần **{_fmt(s1, 1)}** (thang điểm 10, khoảng {rng}), quy đổi theo Điều 11 "
                 f"QĐ 712/QĐ-ĐHKTQD là điểm chữ **{letter}** — tương đương **{gpa4}** (thang điểm 4) — **{status}**."
             )
             with tracer.span("s1.score_calc") as sp:
@@ -504,6 +524,126 @@ class Orchestrator:
                 path="S1",
                 intent="fact_lookup",
                 confidence=0.96,
+            )
+
+        return None
+
+    def _lookup_letter_grade(
+        self,
+        question: str,
+        cohort: int | None,
+        tracer: Tracer,
+    ) -> Answer | None:
+        """Deterministic System-1 lookup for NEU course letter-grade conversion & pass/fail thresholds.
+
+        Handles queries where single-letter tokens (A, B, C, D, F) would otherwise be swamped in BM25
+        by legal clause markers ('a)', 'b)'), e.g. 'bao nhiêu điểm thì được A', 'mấy điểm được B+',
+        'điểm C là bao nhiêu điểm', 'bao nhiêu điểm thì bị F', 'bao nhiêu điểm thì qua môn'.
+        The grade conversion table is identical across QĐ 712 (K63+), QĐ 389 (K61–K62), and QĐ 1212 (K54–K60).
+        """
+        q_low = question.lower().strip()
+        # Exclude unrelated domains, legal clause references ("điểm a khoản 1"), comparisons, and procedures
+        if re.search(
+            r"\b(?:rèn luyện|tốt nghiệp|học bổng|tuyển sinh|xét tuyển|tổ hợp|khối\s+[a-d]|"
+            r"tòa\s*nhà|nhà\s+a|phòng\s+[a-f]|chứng chỉ|tiếng anh|ngoại ngữ|vstep|ielts|toeic|acca|"
+            r"khác nhau|so sánh|phân biệt|khoản\s+\d|điều\s+\d|học phí|tín chỉ|"
+            r"học lại|thi lại|cải thiện|cảnh báo|hủy|bảo lưu|miễn|rút|trả nợ|phúc khảo|thủ tục|"
+            r"làm sao|làm gì|như thế nào|thế nào|kiểu gì|có được|có bị|có phải học)\b",
+            q_low,
+        ):
+            return None
+
+        # Skip if the user provided a concrete numeric score (handled by _classify_numeric_score)
+        scrubbed = re.sub(r"\b(?:khóa\s*k?|k)\s*\d{2}\b", " ", q_low)
+        scrubbed = re.sub(r"\b(?:qđ|quyết\s+định|điều|khoản)\s*(?:số\s*)?\d+\b", " ", scrubbed)
+        scrubbed = re.sub(r"\b(?:thang|hệ)\s+(?:điểm\s+)?(?:4|10|100)\b", " ", scrubbed)
+        if re.search(r"(?<!\w)\d+(?:[.,]\d+)?(?!\w)", scrubbed):
+            return None
+
+        if cohort is not None and cohort <= 60:
+            reg_label = "Điều 5 QĐ 1212/QĐ-ĐHKTQD (áp dụng khóa K54–K60)"
+            cite_pass = "QD_1212_QD_DHKTQD_Quy_dinh_dao_tao_tin_chi_2012 p.6"
+            cite_fail = "QD_1212_QD_DHKTQD_Quy_dinh_dao_tao_tin_chi_2012 p.7"
+        elif cohort is not None and cohort in (61, 62):
+            reg_label = "Điều 18 QĐ 389/QĐ-ĐHKTQD (áp dụng khóa K61–K62)"
+            cite_pass = cite_fail = "389-Quyche-Daotao-Daihoc-K61-62 p.12"
+        else:
+            reg_label = "Điều 11 QĐ 712/QĐ-ĐHKTQD"
+            cite_pass = cite_fail = "QD_712_2025_Quy_che_dao_tao_DHKTQD_Phan_1_Trang_1_33 p.13"
+
+        grade_table: dict[str, tuple[str, str, bool]] = {
+            "A+": ("từ 9,0 đến 10", "4,0", True),
+            "A": ("từ 8,5 đến 8,9", "4,0", True),
+            "B+": ("từ 8,0 đến 8,4", "3,5", True),
+            "B": ("từ 7,0 đến 7,9", "3,0", True),
+            "C+": ("từ 6,5 đến 6,9", "2,5", True),
+            "C": ("từ 5,5 đến 6,4", "2,0", True),
+            "D+": ("từ 5,0 đến 5,4", "1,5", True),
+            "D": ("từ 4,5 đến 4,9", "1,0", True),
+            "F": ("dưới 4,5", "0,0", False),
+        }
+
+        inquiry_cue = re.search(
+            r"\b(?:bao nhiêu|mấy|khoảng nào|từ\s+đâu|là gì|thang\s*(?:điểm\s*)?(?:10|4)|"
+            r"hệ\s*(?:10|4)|quy đổi|bằng|tương đương|tối thiểu|dưới|trên|cần|để)\b",
+            q_low,
+        )
+        if not inquiry_cue:
+            return None
+
+        # Sub-case A: Specific letter grade (A+, A, B+, B, C+, C, D+, D, F)
+        m_grades = re.findall(
+            r"(?:\b(?:được|đạt|bị|dính|lấy|ăn|điểm(?:\s+chữ)?|mức|chữ)\s+)(a\+|b\+|c\+|d\+|[a-df])(?![\w+])",
+            q_low,
+        )
+        if not m_grades and "điểm" in q_low:
+            m_grades = re.findall(
+                r"(?:^|(?<=\s))(A\+|B\+|C\+|D\+|[A-DF])(?=\s+(?:là|thì|bằng|tương đương|quy đổi|cần|từ|dưới)\b)",
+                question,
+            )
+        unique_grades = list(dict.fromkeys(g.upper() for g in m_grades))
+        if len(unique_grades) == 1 and unique_grades[0] in grade_table:
+            g = unique_grades[0]
+            rng10, gpa4, passed = grade_table[g]
+            status = "Loại đạt (qua môn)" if passed else "Loại không đạt (trượt môn)"
+            extra = (
+                " (Lưu ý: từ **9,0 đến 10** là điểm chữ **A+**, cũng tương đương **4,0** thang điểm 4.)"
+                if g == "A"
+                else ""
+            )
+            text = (
+                f"Theo bảng quy đổi điểm học phần tại {reg_label}, điểm chữ **{g}** ứng với "
+                f"thang điểm 10 **{rng10}** — tương đương **{gpa4}** theo thang điểm 4 (**{status}**).{extra}"
+            )
+            with tracer.span("s1.grade_table") as sp:
+                sp["detail"] = f"Letter {g} -> {rng10} (GPA {gpa4})"
+            return Answer(
+                text=text,
+                citations=[cite_pass if passed else cite_fail],
+                path="S1",
+                intent="fact_lookup",
+                confidence=0.95,
+            )
+
+        # Sub-case B: Pass / fail threshold ("bao nhiêu điểm thì qua môn" / "dưới bao nhiêu điểm thì trượt môn")
+        if (
+            not unique_grades
+            and "điểm" in q_low
+            and re.search(r"\b(?:qua môn|đạt môn|trượt môn|rớt môn|tạch môn|không đạt)\b", q_low)
+        ):
+            text = (
+                f"Theo bảng quy đổi điểm học phần tại {reg_label}, điểm học phần đạt (qua môn) là "
+                f"**từ 4,5 trở lên** theo thang điểm 10 (tương ứng từ điểm chữ **D — 1,0** thang điểm 4 trở lên); "
+                f"**dưới 4,5** là điểm chữ **F (0,0)** — loại không đạt (trượt môn)."
+            )
+            with tracer.span("s1.grade_table") as sp:
+                sp["detail"] = "Pass/fail threshold -> >= 4.5 (D) / < 4.5 (F)"
+            return Answer(
+                text=text,
+                citations=[cite_pass],
+                path="S1",
+                intent="fact_lookup",
+                confidence=0.95,
             )
 
         return None

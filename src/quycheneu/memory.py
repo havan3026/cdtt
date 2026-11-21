@@ -40,6 +40,12 @@ SLOT_GROUPS: dict[str, tuple[str, ...]] = {
         "điểm a+", "điểm b+", "điểm c+", "điểm d+",
         "điểm a", "điểm b", "điểm c", "điểm d", "điểm f", "điểm i", "điểm r", "điểm m", "điểm p",
         "ký hiệu r", "ký hiệu i", "ký hiệu m", "ký hiệu p",
+        "được a+", "được b+", "được c+", "được d+",
+        "được a", "được b", "được c", "được d", "được f",
+        "đạt a+", "đạt b+", "đạt c+", "đạt d+",
+        "đạt a", "đạt b", "đạt c", "đạt d",
+        "bị f",
+        "a+", "b+", "c+", "d+",
     ),
     "level": ("bậc 1", "bậc 2", "bậc 3", "bậc 4", "bậc 5", "bậc 6"),
     "program": (
@@ -268,6 +274,8 @@ def _slot_pattern(val: str) -> str:
         return r"(?<!điểm\s)(?<!\w)trung bình(?!\s+(?:tích|chung|cộng|học kỳ))(?!\w)"
     if val == "tốt":
         return r"(?<!\w)tốt(?!\s+nghiệp)(?!\w)"
+    if val.endswith("+") or re.fullmatch(r"(?:điểm|được|đạt|bị|ký hiệu)\s+[a-z]", val, flags=_I):
+        return rf"(?<!\w){re.escape(val)}(?![\w+])"
     return rf"(?<!\w){re.escape(val)}(?!\w)"
 
 
@@ -303,7 +311,8 @@ def _novel_topic_tokens(question: str, prev_question: str) -> list[str]:
     """Return substantive tokens in `question` that are absent from `prev_question` and not generic/slot noise."""
     body = _TRANSITION_PREFIX.sub(" ", question).strip()
     slot = _find_slot(body) or _find_slot(question)
-    slot_toks = set(content_tokens(slot[1])) if slot else set()
+    same_paradigm = bool(slot and _find_slot_in_group(prev_question, slot[0]))
+    slot_toks = set(content_tokens(slot[1])) if (slot and (same_paradigm or not _COMPLETE_Q.search(question))) else set()
     body = _GENERIC_FOLLOWUP_PHRASES.sub(" ", body)
     prev_toks = set(content_tokens(prev_question))
     novel: list[str] = []
@@ -359,6 +368,10 @@ def is_followup_question(question: str, turns: list[Turn]) -> bool:
     subj_matches = [m.group(0).lower() for m in _SUBJECT_ANCHOR.finditer(q)]
     has_new_subject = bool(subj_matches) and any(s not in prev_low for s in subj_matches)
     slot = _find_slot(q)
+    if not slot:
+        cleaned_bare = _FILLER_STRIP.sub(" ", q).strip(" ?.,!")
+        if re.fullmatch(r"[A-DFa-df]", cleaned_bare) and _find_slot_in_group(prev_q, "grade"):
+            slot = ("grade", cleaned_bare.upper())
     old_slot_val = _find_slot_in_group(prev_q, slot[0]) if slot else None
     contrasting_slot = bool(slot and old_slot_val and old_slot_val.lower() != slot[1].lower())
     novel_toks = _novel_topic_tokens(q, prev_q)
@@ -568,6 +581,9 @@ class ConversationMemory:
 
         # Follow-up detected! Try Subcase A: slot substitution in last.resolved_question
         slot = _find_slot(cleaned) or _find_slot(q)
+        if not slot and re.fullmatch(r"[A-DFa-df]", cleaned):
+            if _find_slot_in_group(last.resolved_question, "grade"):
+                slot = ("grade", cleaned.upper())
         if slot:
             group, new_val = slot
             old_val = _find_slot_in_group(last.resolved_question, group)
@@ -575,8 +591,21 @@ class ConversationMemory:
                 rem = re.sub(_slot_pattern(new_val), " ", cleaned, flags=_I)
                 extra_toks = [t for t in content_tokens(rem) if t not in _SLOT_PREFIX_WORDS and t not in _QUESTION_NOISE]
                 if len(extra_toks) <= 2:
+                    replacement = new_val
+                    if group == "grade":
+                        m_old_pref = re.match(r"^(điểm|được|đạt|bị|ký hiệu)\s+", old_val, flags=_I)
+                        m_new_pref = re.match(r"^(điểm|được|đạt|bị|ký hiệu)\s+(.+)$", new_val, flags=_I)
+                        if m_old_pref and not m_new_pref:
+                            replacement = f"{m_old_pref.group(1)} {new_val}"
+                        elif (
+                            m_old_pref
+                            and m_new_pref
+                            and m_old_pref.group(1).lower() in ("được", "đạt")
+                            and m_new_pref.group(1).lower() == "điểm"
+                        ):
+                            replacement = f"{m_old_pref.group(1)} {m_new_pref.group(2)}"
                     resolved = re.sub(
-                        _slot_pattern(old_val), new_val, last.resolved_question, count=1, flags=_I
+                        _slot_pattern(old_val), replacement, last.resolved_question, count=1, flags=_I
                     )
                     return MemoryResolution(
                         original=q,
@@ -585,7 +614,7 @@ class ConversationMemory:
                         inherited_intent=last.intent,
                         context_summary=self._format_context(limit=2),
                         cohort=active_cohort,
-                        detail=f"nối ngữ cảnh (thay '{old_val}' → '{new_val}'): '{resolved}'",
+                        detail=f"nối ngữ cảnh (thay '{old_val}' → '{replacement}'): '{resolved}'",
                     )
 
         # Subcase B: Anaphoric or elaboration follow-up — inject compact subject/entity anchors

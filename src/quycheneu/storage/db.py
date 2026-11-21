@@ -369,7 +369,14 @@ class Database:
              ('"liên hệ"', '"điện thoại"', '"email"')),
             (("học phí",),
              ('"học phí đại học chính quy"', '"18 triệu đồng"', '"25 triệu đồng"', '"lộ trình tăng học phí"')),
+            (("điểm chữ", "thang điểm chữ", "quy đổi điểm", "bảng điểm chữ", "qua môn", "đạt môn"),
+             ('"thang điểm chữ"', '"thang điểm 10"', '"thang điểm 4"', '"loại đạt"', '"điểm học phần"')),
         )
+        if (
+            re.search(r"\b(?:được|đạt|bị|điểm)\s+(?:a\+|b\+|c\+|d\+|[a-df])(?![\w+])", q_lower)
+            and not re.search(r"\b(?:khoản\s+\d|điều\s+\d|rèn luyện|tốt nghiệp)\b", q_lower)
+        ):
+            parts.extend(['"thang điểm chữ"', '"thang điểm 10"', '"thang điểm 4"', '"loại đạt"', '"điểm học phần"'])
         if "xếp loại" in q_lower and "tốt nghiệp" in q_lower:
             parts.extend(['"hạng tốt nghiệp"', '"điểm trung bình"', '"xuất sắc"'])
         if "điều kiện" in q_lower and "tốt nghiệp" in q_lower:
