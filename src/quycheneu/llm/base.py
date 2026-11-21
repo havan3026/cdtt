@@ -10,6 +10,8 @@ ANSWER_SYSTEM = (
     "You answer questions about the user's own study notes and personal documents.\n"
     "Use ONLY the numbered sources. Cite each supporting source using exact square-bracket numbers like [1] or [2] "
     "(do NOT replace [n] with document names in parentheses).\n"
+    "Copy exact institution names (Đại học Kinh tế Quốc dân / NEU), document numbers (e.g., 712/QĐ-ĐHKTQD), "
+    "emails, and numbers verbatim from the sources — NEVER invent or alter names, emails, or numbers.\n"
     "If the user asks for a category or rank that does not exist in the regulation (for example, 'loại Giỏi' "
     "for Điểm rèn luyện which only has Xuất sắc, Tốt, Khá, Trung bình, Yếu, Kém), state clearly that the "
     "regulation does not have that rank and list the actual ranks from the cited source.\n"

@@ -78,11 +78,29 @@ _VI_CONNECTIVES = frozenset({
 })
 
 
+_SIG_NUM = re.compile(r"(?<!\w)\d{2,}(?:[.,]\d+)?|\d+[.,]\d+(?!\w)")
+
+
+def _norm_sig_nums(text: str) -> set[str]:
+    out: set[str] = set()
+    for m in _SIG_NUM.findall(text):
+        n = m.replace(",", ".")
+        out.add(n if "." in n else (n.lstrip("0") or "0"))
+    return out
+
+
 def lexical_coverage(claim: str, evidence: list[str]) -> float:
     claim_toks = norm_set(claim) - {t[:5] for t in _VI_CONNECTIVES}
     if not claim_toks:
         return 1.0
-    return len(claim_toks & norm_set("\n".join(evidence))) / len(claim_toks)
+    ev_joined = "\n".join(evidence)
+    # Reject hallucinated multi-digit numbers / decimals (e.g. "28 triệu đến 35 triệu") absent from evidence
+    c_nums = _norm_sig_nums(claim)
+    if c_nums:
+        e_nums = _norm_sig_nums(ev_joined)
+        if not (c_nums <= e_nums):
+            return 0.0
+    return len(claim_toks & norm_set(ev_joined)) / len(claim_toks)
 
 
 @lru_cache(maxsize=2)

@@ -27,7 +27,13 @@ class OllamaReasoner:
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "stream": False,
-            "options": {"temperature": 0, "repeat_penalty": 1.15, "num_ctx": 2048, "num_predict": 120 if json_mode else 280},
+            "keep_alive": "10m",
+            "options": {
+                "temperature": 0,
+                "repeat_penalty": 1.15,
+                "num_ctx": 3072,
+                "num_predict": 120 if json_mode else 420,
+            },
         }
         if json_mode:
             payload["format"] = "json"
@@ -80,13 +86,23 @@ class OllamaReasoner:
             from quycheneu.guardrails import IDK
 
             return IDK
+        # Keep local prompt compact (top 4 sources, <= 850 chars each) so small local models stay
+        # safely inside `num_ctx=3072` (never evicting ANSWER_SYSTEM) and prefill 2x faster on CPU.
+        compact = [
+            Chunk(
+                id=c.id, doc_id=c.doc_id, doc_title=c.doc_title, page=c.page,
+                text=c.text[:850] + ("…" if len(c.text) > 850 else ""),
+                course=c.course, kind=c.kind, score=c.score, label=c.label,
+            )
+            for c in chunks[:4]
+        ]
         ctx = (
             "Recent conversation context (for reference only; answer ONLY the current Question below, "
             "do NOT repeat answers to previous questions, and cite ONLY the numbered sources below):\n"
             f"{history}\n\n"
             if history else ""
         )
-        user = f"{ctx}Sources:\n{format_sources(chunks)}\n\nQuestion: {question}"
+        user = f"{ctx}Sources:\n{format_sources(compact)}\n\nQuestion: {question}"
         return self._chat(ANSWER_SYSTEM, user)
 
 

@@ -253,18 +253,19 @@ _REG_RULES: list[tuple[re.Pattern[str], str, callable]] = [
             f"đối với sinh viên năm thứ nhất (không tính học trả nợ, cải thiện điểm, GDTC, GDQP); mọi học phần đạt từ 4,5/10 trở lên"
         ),
     ),
-    # 19. Học phí dự kiến ĐHCQ chương trình chuẩn (Đề án tuyển sinh ĐHCQ 2025)
+    # 19. Học phí dự kiến ĐHCQ chương trình chuẩn & hướng dẫn tra cứu CLC/POHE/AEP (Đề án tuyển sinh ĐHCQ 2025)
     (
         re.compile(
             r"Học phí đại học chính quy chương trình chuẩn.{0,120}?khoảng từ\s*(18\s*triệu\s*đồng)\s*đến\s*(25\s*triệu\s*đồng/năm học)",
             _I,
         ),
-        "Học phí của trường là bao nhiêu (học phí đại học chính quy chương trình chuẩn năm học 2025 - 2026)",
+        "Học phí của trường là bao nhiêu (học phí đại học chính quy chương trình chuẩn chất lượng cao CLC tiên tiến AEP POHE năm học 2025 - 2026)",
         lambda m: (
-            f"Theo Đề án tuyển sinh ĐHCQ năm 2025 của NEU, học phí đại học chính quy chương trình chuẩn năm học 2025–2026 "
-            f"dự kiến khoảng từ {m.group(1)} đến {m.group(2)} tùy theo ngành/chương trình học; lộ trình tăng học phí tối đa "
-            f"10%/năm theo Nghị định 81/NĐ-CP. Để biết mức học phí chi tiết từng ngành, chương trình đặc thù (CLC/POHE/AEP) "
-            f"hoặc từng học kỳ, bạn liên hệ Phòng Tài chính - Kế toán (tckt@neu.edu.vn)"
+            f"Theo Đề án tuyển sinh ĐHCQ năm 2025 của NEU, văn bản quy định mức học phí đại học chính quy chương trình chuẩn "
+            f"năm học 2025–2026 dự kiến khoảng từ {m.group(1)} đến {m.group(2)} tùy theo ngành/chương trình học (lộ trình tăng "
+            f"tối đa 10%/năm theo Nghị định 81/NĐ-CP). Đề án không niêm yết con số cố định riêng cho chương trình Chất lượng cao "
+            f"(CLC), Tiên tiến (AEP) hay POHE trong bảng chung — để tra cứu biểu phí chi tiết từng chương trình đặc thù hoặc từng học kỳ, "
+            f"sinh viên liên hệ Phòng Tài chính - Kế toán (tckt@neu.edu.vn)"
         ),
     ),
 ]
