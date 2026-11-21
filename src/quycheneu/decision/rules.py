@@ -50,8 +50,9 @@ ROUTE_PATTERNS: dict[str, list[tuple[re.Pattern[str], float]]] = {
         (re.compile(r"\b(where have i used|in common|overlap|link between|connection between)\b", _I), 3.0),
     ],
     "explain": [
-        (re.compile(r"\b(giải thích|trình bày|nêu rõ|như thế nào|thế nào|trường hợp nào|gồm những gì|"
-                    r"điều kiện|căn cứ nào|làm sao|làm gì\s+(?:để|mới)|cần\s+(?:gì|những gì)\s+(?:để|mới))\b", _I), 2.0),
+        (re.compile(r"\b(giải thích|trình bày|nêu rõ|như thế nào|như nào|thế nào|kiểu gì|kiểu nào|cách nào|"
+                    r"trường hợp nào|gồm những gì|điều kiện|căn cứ nào|làm sao|"
+                    r"làm gì\s+(?:để|mới)|cần\s+(?:gì|những gì)\s+(?:để|mới))\b", _I), 2.0),
         (re.compile(r"^\s*(explain|describe|define|summari[sz]e|what (?:is|are) (?!my\b)|how (?:does|do)|why)",
                     _I), 2.0),
         (re.compile(r"\b(concept|algorithm|meaning of)\b", _I), 0.5),

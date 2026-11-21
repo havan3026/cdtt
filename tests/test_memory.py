@@ -207,6 +207,26 @@ def test_casual_prefix_topic_shift_not_polluted():
     r_deictic = mem.resolve("học kỳ này đăng ký tối đa bao nhiêu tín chỉ?")
     assert not r_deictic.is_followup
 
+    # Short colloquial new-topic queries ("kiểu gì", 2-3 token new topics) MUST NOT inherit prior turn
+    for short_new_topic in (
+        "đăng ký thạc sĩ kiểu gì",
+        "bảo lưu kiểu gì",
+        "học bổng kiểu gì",
+        "thạc sĩ kiểu gì",
+        "bảo lưu?",
+        "đăng ký cao học kiểu gì",
+        "đăng ký câu lạc bộ ở đâu",
+    ):
+        r_short = mem.resolve(short_new_topic)
+        assert not r_short.is_followup, f"Expected standalone for {short_new_topic!r}, got: {r_short.resolved!r}"
+        assert r_short.context_summary == ""
+
+    # Short subject-less colloquial follow-up ("đóng kiểu gì") STILL inherits "học phí"
+    r_how_pay = mem.resolve("đóng kiểu gì?")
+    assert r_how_pay.is_followup
+    assert "học phí" in r_how_pay.resolved.lower()
+    assert "vậy" not in r_how_pay.resolved.lower()
+
 
 def test_contextual_followups_and_slot_paradigms():
     """Verify generic-noun follow-ups, conditional follow-ups, and capstone/program/grad_req slot substitutions."""
@@ -216,6 +236,8 @@ def test_contextual_followups_and_slot_paradigms():
     mem.record(q1, q1, Answer(text="Cần có lý do chính đáng và đơn xin nghỉ [1].", intent="explain", path="S2"))
     r_where = mem.resolve("Nộp hồ sơ ở đâu?")
     assert r_where.is_followup and "nghỉ học" in r_where.resolved.lower()
+    r_reg = mem.resolve("Đăng ký ở đâu?")
+    assert r_reg.is_followup and "nghỉ học" in r_reg.resolved.lower()
     r_time = mem.resolve("Thế còn thời gian giải quyết mất bao lâu?")
     assert r_time.is_followup and "nghỉ học" in r_time.resolved.lower()
 

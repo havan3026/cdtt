@@ -132,7 +132,8 @@ _SUBJECT_ANCHOR = re.compile(
     r"điểm rèn luyện|điểm trung bình|điểm chữ|điểm chuẩn|điểm danh|chuyên cần|thang điểm|hệ điểm|"
     r"xếp loại\s+(?:tốt nghiệp|rèn luyện|học lực)|hạng tốt nghiệp|bằng\s+(?:giỏi|khá|xuất sắc|trung bình)|"
     r"chương trình\s+(?:tiên tiến|chất lượng cao|chính quy|chuẩn|đào tạo|đại trà)|"
-    r"aep|pohe|clc|thạc sĩ|tiến sĩ|sau đại học|mở ngành|"
+    r"aep|pohe|clc|thạc sĩ|tiến sĩ|cao học|nghiên cứu sinh|sau đại học|mở ngành|"
+    r"thẻ sinh viên|giấy xác nhận|xác nhận sinh viên|nhập học|khai giảng|bảo hiểm y tế|bhyt|"
     r"phòng\s+(?:quản lý|đào tạo|khảo thí|tài chính|công tác)|ctsv|qldt|"
     r"quy chế\s+(?:đào tạo|học bổng|rèn luyện|công tác)|hồ sơ tuyển sinh|thắc mắc về điểm|"
     r"(?:quyết định|qđ|thông tư|công văn)\s*(?:số\s*)?\d+|"
@@ -156,7 +157,7 @@ _SLOT_PREFIX_WORDS = frozenset({"loại", "hạng", "mức", "bậc", "sinh", "v
 _QUESTION_NOISE = frozenset({
     # Interrogatives, quantifiers, and temporal/spatial question words
     "bao", "nhiêu", "giờ", "lúc", "khoảng", "ứng", "tương", "nghĩa", "ký", "hiệu", "chữ", "mấy",
-    "số", "ngày", "tháng", "lâu", "đâu", "sao", "thế", "nào", "gì", "ai", "những", "nữa", "thêm",
+    "số", "ngày", "tháng", "lâu", "đâu", "sao", "thế", "nào", "gì", "ai", "những", "nữa", "thêm", "kiểu",
     # Conversational modal particles, pronouns & politeness fillers (avoid leaking "vậy", "nhỉ", "ạ", "mình", "em"...)
     "vậy", "nhỉ", "nhé", "nha", "ơi", "chứ", "hả", "ha", "đấy", "đây", "thôi", "luôn",
     "mình", "em", "tớ", "anh", "chị", "ad", "admin", "thầy", "cô", "hộ", "giúp", "xin",
@@ -168,29 +169,34 @@ _QUESTION_NOISE = frozenset({
     "nhưng", "mà", "nếu", "tại", "vì", "do", "khi", "từ", "bị", "đi", "vào", "lên", "xuống",
     "ngoài", "khác", "giải", "thích", "trình", "bày", "nêu", "nói", "chưa", "có", "không",
 })
-# Generic academic/procedural nouns and condition/consequence words that often appear in
-# context-dependent follow-ups ("Nộp hồ sơ ở đâu?", "Thời gian giải quyết bao lâu?",
-# "Trường hợp nào thì bị giảm đi một mức?"). Excluded when checking open-domain topic shifts.
+# Multi-word generic Vietnamese follow-up phrases stripped BEFORE measuring open-domain novel tokens
+# (avoids stripping single homonym syllables like "bộ" in "câu lạc bộ" or "mở" in "mở cửa").
+_GENERIC_FOLLOWUP_PHRASES = re.compile(
+    r"\b(?:điều kiện|trường hợp|thủ tục|hồ sơ|giấy tờ|thời gian|thời hạn|hạn nộp|hết hạn|"
+    r"giải quyết|liên hệ|liên lạc|chuyên viên|cán bộ|phụ trách|đăng ký|kiểm tra|tra cứu|"
+    r"xác nhận|bổ sung|gia hạn|hiệu lực|ban hành|bắt đầu|kết thúc|kéo dài|nộp muộn|"
+    r"bị phạt|quy định|quy chế|quyết định|yêu cầu|tiêu chuẩn|đối tượng|phạm vi|hình thức|"
+    r"xử lý|áp dụng|chấp nhận|bắt buộc|kết quả|thông tin|tài liệu|văn bản|sinh viên|"
+    r"nhà trường|đại học|lệ phí|chi phí|xếp loại|tối đa|tối thiểu|điện thoại)\b",
+    _I,
+)
 _GENERIC_FOLLOWUP_TOKENS = _QUESTION_NOISE | frozenset({
-    "điều", "kiện", "trường", "hợp", "thủ", "tục", "hồ", "sơ", "giấy", "tờ", "thời", "gian",
-    "hạn", "hết", "mức", "loại", "hạng", "bậc", "điểm", "xếp", "quy", "chế", "định", "quyết",
-    "cách", "yêu", "cầu", "tiêu", "chuẩn", "đối", "tượng", "phạm", "vi", "hình", "thức",
-    "xử", "lý", "giảm", "tăng", "mất", "nộp", "đóng", "lệ", "phí", "chi", "tiền",
-    "sinh", "viên", "nhà", "neu", "đại", "học", "môn", "lớp", "kỳ", "năm", "phần",
-    "cái", "việc", "chuyện", "liên", "hệ", "lạc", "email", "mail", "điện", "thoại", "hotline",
-    "tối", "đa", "thiểu", "áp", "dụng", "chấp", "nhận", "bắt", "buộc", "tuần", "đợt",
-    "kết", "quả", "thông", "tin", "bản", "văn", "tài", "liệu", "file", "cấp", "xét", "tính",
-    "trừ", "cộng", "đạt", "trở", "sau", "trước", "đầu", "cuối", "giữa",
-    "muộn", "trễ", "phạt", "duyệt", "chậm", "thiếu", "vượt", "hưởng",
+    "mức", "loại", "hạng", "bậc", "điểm", "cách", "giảm", "tăng", "mất", "nộp", "đóng",
+    "phí", "tiền", "neu", "học", "môn", "lớp", "kỳ", "năm", "phần", "cái", "việc", "chuyện",
+    "email", "mail", "hotline", "tuần", "đợt", "file", "cấp", "xét", "tính", "trừ", "cộng",
+    "đạt", "trở", "sau", "trước", "đầu", "cuối", "giữa", "muộn", "trễ", "phạt", "duyệt",
+    "chậm", "thiếu", "vượt", "hưởng", "hủy", "rút", "chuyển", "lấy", "tải", "miễn", "thi",
+    "trường",
 })
 _WH_COMPLETE_Q = re.compile(
     r"\b(?:bao nhiêu|bao giờ|khi nào|lúc nào|đợt nào|ngày nào|năm nào|tháng nào|tuần nào|"
     r"bao lâu|mấy\s+(?:giờ|tín chỉ|tuần|tháng|năm|lần|buổi|kỳ|học kỳ|điểm|môn|bậc|mức|loại|hạng|trăm|triệu)|"
     r"ở đâu|nơi nào|phòng nào|cửa nào|cổng nào|ai\s+(?:phụ trách|giải quyết|ký|duyệt)|"
-    r"như thế nào|như nào|thế nào|là gì|loại gì|loại nào|điểm chữ gì|điểm chữ nào|"
+    r"như thế nào|như nào|thế nào|kiểu gì|kiểu nào|bằng cách nào|làm cách nào|cách nào|"
+    r"là gì|loại gì|loại nào|điểm chữ gì|điểm chữ nào|"
     r"hạng gì|hạng nào|mức nào|mức gì|bậc nào|bậc gì|khoảng nào|số mấy|số nào|"
     r"gồm\s+(?:những\s+)?gì|có\s+những\s+gì|cần\s+(?:những\s+)?(?:gì|giấy tờ gì|hồ sơ gì|điều kiện gì|tài liệu gì)|"
-    r"yêu cầu gì|điều kiện gì|quy định gì|làm gì|làm sao|cách nào|tại sao|vì sao|"
+    r"yêu cầu gì|điều kiện gì|quy định gì|làm gì|làm sao|tại sao|vì sao|"
     r"căn cứ nào|chứng chỉ[^?]*nào|hành vi nào|trường hợp nào|"
     r"what\s+(?:is|are|does|do)|when\s+(?:is|are|can|do|does)|where\s+(?:is|are|can|do)|"
     r"how\s+(?:many|much|long|to|do|does|can))\b",
@@ -280,6 +286,7 @@ def _novel_topic_tokens(question: str, prev_question: str) -> list[str]:
     body = _TRANSITION_PREFIX.sub(" ", question).strip()
     slot = _find_slot(body) or _find_slot(question)
     slot_toks = set(content_tokens(slot[1])) if slot else set()
+    body = _GENERIC_FOLLOWUP_PHRASES.sub(" ", body)
     prev_toks = set(content_tokens(prev_question))
     novel: list[str] = []
     for tok in content_tokens(body):
@@ -363,23 +370,26 @@ def is_followup_question(question: str, turns: list[Turn]) -> bool:
     if len(toks) <= 8 and has_pronoun:
         return True
 
-    # 4. Complete self-contained question (explicit subject or open-domain novel WH-topic)
-    if has_complete_q and not has_elliptical_yn:
-        if subj_matches:
-            return False
-        if not same_slot_group and _WH_COMPLETE_Q.search(q) and len(_novel_topic_tokens(q, prev_q)) >= 2:
-            return False
+    # 4. Self-contained new-topic check (runs BEFORE short-length fallback so short new-topic
+    #    queries like "bảo lưu kiểu gì", "thạc sĩ kiểu gì", "bảo lưu?", "học bổng?" NEVER get
+    #    polluted by an unrelated prior turn).
+    if _is_self_contained_topic_shift():
+        return False
 
-    # 5. Very short elliptical fragments ("Loại Giỏi?", "Mất bao lâu?", "Ở đâu?")
+    # 5. Complete question with explicit subject (e.g. "bao nhiêu điểm thì được học bổng", "4.3 có qua môn không")
+    if has_complete_q and not has_elliptical_yn and subj_matches and not _has_omitted_program_qualifier(prev_q, q):
+        return False
+
+    # 6. Very short elliptical fragments without a new subject ("Loại Giỏi?", "Mất bao lâu?", "Ở đâu?", "Đóng kiểu gì?")
     if len(toks) <= 3:
         return True
 
-    # 6. Short/medium question with NO explicit subject anchor (e.g. "Trường hợp nào thì bị giảm đi một mức?",
-    #    "Nộp hồ sơ ở đâu?", "Cần những giấy tờ gì?", "Bị cảnh báo có được xét không?")
+    # 7. Short/medium question with NO explicit subject anchor (e.g. "Trường hợp nào thì bị giảm đi một mức?",
+    #    "Nộp hồ sơ ở đâu?", "Đăng ký ở đâu?", "Cần những giấy tờ gì?", "Bị cảnh báo có được xét không?")
     if len(toks) <= 8 and not subj_matches:
         return True
 
-    # 7. Short contrasting slot question without a full question structure, e.g. "Sinh viên năm thứ hai?"
+    # 8. Short contrasting slot question without a full question structure, e.g. "Sinh viên năm thứ hai?"
     if len(toks) <= 4 and not has_complete_q and same_slot_group:
         return True
     return False
