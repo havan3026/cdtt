@@ -7,14 +7,17 @@ running a local Ollama model is impossible due to RAM limits. Local runs continu
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.request
 
 from quycheneu.llm.base import ANSWER_SYSTEM, PLAN_SYSTEM, format_sources
+from quycheneu.llm.extractive import ExtractiveReasoner
 from quycheneu.llm.ollama import LLMUnavailableError
 from quycheneu.types import Chunk
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_FALLBACK_MODELS = ("gemini-3.8-flash", "gemini-3.8-flash-lite", "gemini-2.5-flash-lite")
 DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 
 
@@ -43,8 +46,7 @@ class GeminiReasoner:
             raise LLMUnavailableError(
                 "Chưa cấu hình khóa API cho Google Gemini (QUYCHENEU_API_KEY hoặc GEMINI_API_KEY)."
             )
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
-        gen_cfg: dict = {"temperature": 0.0, "maxOutputTokens": 256 if json_mode else 700}
+        gen_cfg: dict = {"temperature": 0.0, "maxOutputTokens": 1024 if json_mode else 4096}
         if json_mode:
             gen_cfg["responseMimeType"] = "application/json"
         payload = {
@@ -52,45 +54,59 @@ class GeminiReasoner:
             "contents": [{"role": "user", "parts": [{"text": user}]}],
             "generationConfig": gen_cfg,
         }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "x-goog-api-key": self.api_key,
-                "User-Agent": "quycheneu/1.0",
-            },
-        )
-        self.calls += 1
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            usage = data.get("usageMetadata") or {}
-            self.tokens += int(usage.get("totalTokenCount", 0))
-            candidates = data.get("candidates") or []
-            if not candidates:
-                return "I don't know based on your documents."
-            parts = (candidates[0].get("content") or {}).get("parts") or []
-            text = "".join(str(p.get("text", "")) for p in parts).strip()
-            return text or "I don't know based on your documents."
-        except urllib.error.HTTPError as exc:
-            detail = ""
+        candidates_to_try = [self.model] + [m for m in GEMINI_FALLBACK_MODELS if m != self.model]
+        last_exc: Exception | None = None
+        for attempt_idx, target_model in enumerate(candidates_to_try):
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:generateContent"
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": self.api_key,
+                    "User-Agent": "quycheneu/1.0",
+                },
+            )
+            self.calls += 1
             try:
-                err_obj = json.loads(exc.read().decode("utf-8", errors="replace"))
-                detail = (err_obj.get("error") or {}).get("message", "")
-            except Exception:
-                pass
-            raise LLMUnavailableError(
-                f"Google Gemini API báo lỗi HTTP {exc.code} ({self.model}): {detail or exc.reason}"
-            ) from exc
-        except (urllib.error.URLError, TimeoutError, KeyError, ValueError) as exc:
-            raise LLMUnavailableError(f"Không kết nối được Google Gemini API ({self.model}): {exc}") from exc
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                usage = data.get("usageMetadata") or {}
+                self.tokens += int(usage.get("totalTokenCount", 0))
+                candidates = data.get("candidates") or []
+                if not candidates:
+                    return "I don't know based on your documents."
+                parts = (candidates[0].get("content") or {}).get("parts") or []
+                text = "".join(str(p.get("text", "")) for p in parts).strip()
+                return text or "I don't know based on your documents."
+            except urllib.error.HTTPError as exc:
+                detail = ""
+                try:
+                    err_obj = json.loads(exc.read().decode("utf-8", errors="replace"))
+                    detail = (err_obj.get("error") or {}).get("message", "")
+                except Exception:
+                    pass
+                last_exc = LLMUnavailableError(
+                    f"Google Gemini API báo lỗi HTTP {exc.code} ({target_model}): {detail or exc.reason}"
+                )
+                if exc.code in (404, 429, 500, 502, 503, 504) and attempt_idx + 1 < len(candidates_to_try):
+                    time.sleep(0.8 * (attempt_idx + 1))
+                    continue
+                raise last_exc from exc
+            except (urllib.error.URLError, TimeoutError, KeyError, ValueError) as exc:
+                last_exc = LLMUnavailableError(f"Không kết nối được Google Gemini API ({target_model}): {exc}")
+                if attempt_idx + 1 < len(candidates_to_try):
+                    time.sleep(0.8)
+                    continue
+                raise last_exc from exc
+        assert last_exc is not None
+        raise last_exc
 
     def plan_queries(self, question: str) -> list[str]:
-        raw = self._chat(PLAN_SYSTEM, question, json_mode=True)
         try:
+            raw = self._chat(PLAN_SYSTEM, question, json_mode=True)
             queries = [q for q in json.loads(raw).get("queries", []) if isinstance(q, str) and q.strip()]
-        except (json.JSONDecodeError, AttributeError):
+        except (LLMUnavailableError, json.JSONDecodeError, AttributeError):
             queries = []
         return queries[:3] or [question]
 
@@ -105,7 +121,13 @@ class GeminiReasoner:
             if history else ""
         )
         user = f"{ctx}Sources:\n{format_sources(chunks)}\n\nQuestion: {question}"
-        return self._chat(ANSWER_SYSTEM, user)
+        try:
+            return self._chat(ANSWER_SYSTEM, user)
+        except LLMUnavailableError as exc:
+            msg = str(exc)
+            if any(code in msg for code in ("HTTP 503", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 504")):
+                return ExtractiveReasoner().answer(question, chunks, history=history)
+            raise
 
 
 class GroqReasoner:
@@ -132,7 +154,7 @@ class GroqReasoner:
                 {"role": "user", "content": user},
             ],
             "temperature": 0.0,
-            "max_tokens": 256 if json_mode else 700,
+            "max_tokens": 512 if json_mode else 1500,
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}

@@ -238,10 +238,13 @@ class System2Agent:
 
     # ---- nodes -------------------------------------------------------------------------------
     def _plan(self, s: AgentState) -> AgentState:
+        from quycheneu.versioning import detect_cohorts
+
         question, intent, widen = s["question"], s["intent"], s["widen"]
         with s["tracer"].span("s2.plan") as span:
-            # System 1 decides whether planning is worth an LLM call: only multi-part questions need it.
-            if intent in MULTI_QUERY_INTENTS:
+            # System 1 decides whether planning is worth an LLM call: only multi-part questions need it,
+            # and cohort comparisons (e.g. K60 vs K66) already retrieve per-cohort directly in `_act`.
+            if intent in MULTI_QUERY_INTENTS and len(detect_cohorts(question)) <= 1:
                 queries = self.reasoner.plan_queries(question)
                 if question not in queries:
                     queries.append(question)

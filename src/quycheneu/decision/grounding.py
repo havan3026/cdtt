@@ -73,6 +73,8 @@ def split_sentences(text: str) -> list[str]:
 _VI_CONNECTIVES = frozenset({
     "sự", "khác", "biệt", "giữa", "so", "với", "đối", "thì", "mà", "còn", "nhưng",
     "đó", "này", "theo", "như", "sau", "gồm", "chia", "làm", "cụ", "thể", "hai",
+    "ngoài", "ra", "đồng", "về", "khi", "nếu", "hoặc", "tuy", "nhiên", "để", "cần",
+    "đáp", "ứng", "trường", "hợp", "quy", "định", "tại", "văn", "bản",
 })
 
 
