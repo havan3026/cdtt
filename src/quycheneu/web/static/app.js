@@ -268,7 +268,7 @@
     if (data.resolved_question) {
       html += `<div class="context-banner">🔗 <strong>Đã nối ngữ cảnh hội thoại:</strong> ${esc(data.resolved_question)}</div>`;
     }
-    html += `<div>${esc(data.text)}</div>`;
+    html += `<div>${esc(data.text).replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")}</div>`;
 
     if (data.download_url) {
       html += `<div style="margin-top:10px;"><a class="btn btn-primary btn-sm" href="${esc(data.download_url)}" target="_blank">⬇️ Tải văn bản gốc: ${esc(data.download_name || "file")}</a></div>`;

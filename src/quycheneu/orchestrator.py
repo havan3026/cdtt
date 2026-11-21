@@ -207,6 +207,23 @@ class Orchestrator:
 
         resolved_tag = effective_q if (mem_res and mem_res.is_followup and effective_q != clean_q) else None
 
+        if mode == "ours":
+            calc = self._classify_numeric_score(effective_q, active_cohort, tracer)
+            if calc is not None:
+                if guardrails:
+                    with tracer.span("s1.guard.pii") as s:
+                        calc.text, p_verdict = check_pii(calc.text, effective_q)
+                        calc.guard_verdicts.append(p_verdict)
+                        s["detail"] = p_verdict.detail
+                calc.guard_verdicts = verdicts + calc.guard_verdicts
+                calc.resolved_question = resolved_tag
+                calc.version_note = self._build_version_note(
+                    effective_q, active_cohort, memory, calc.text, citations=calc.citations
+                )
+                if memory is not None:
+                    memory.record(question, effective_q, calc)
+                return calc
+
         if mode == "ours" and route.probability >= tau:
             fast = self._fast_path(effective_q, intent_label, route.probability, tracer, tau,
                                    session_id=session_id, cohort=active_cohort)
@@ -286,6 +303,211 @@ class Orchestrator:
         )
 
     # ---- System 1 fast path ----------------------------------------------------------------
+    def _classify_numeric_score(
+        self,
+        question: str,
+        cohort: int | None,
+        tracer: Tracer,
+    ) -> Answer | None:
+        """Deterministic System-1 symbolic classifier for concrete student score queries.
+
+        Prevents small local LLMs (e.g. qwen2.5:3b) from miscomparing decimal ranges or looping
+        on queries like '3.72 tốt nghiệp loại xuất sắc chứ', '3.8 là tốt nghiệp loại gì',
+        '85 điểm rèn luyện là loại gì', or '4.3 có qua môn không'.
+        """
+        q_low = question.lower().strip()
+        # Skip questions asking for ranges, schedules, fees, or non-score lookups
+        if re.search(
+            r"\b(?:bao nhiêu|từ\s+\d|khác nhau|so sánh|phân biệt|cảnh báo|học bổng|tín chỉ|"
+            r"lịch thi|phòng thi|ngày nào|khi nào|học phí|chỉ tiêu|thời hạn|lệ phí)\b",
+            q_low,
+        ):
+            return None
+
+        # Strip cohort tags, doc numbers, 4-digit years, semester/class/floor ordinals before extracting scores
+        scrubbed = re.sub(r"\b(?:khóa\s*k?|k)\s*\d{2}\b", " ", q_low)
+        scrubbed = re.sub(r"\b(?:qđ|quyết\s+định|thông\s+tư|công\s+văn|điều|khoản)\s*(?:số\s*)?\d+\b", " ", scrubbed)
+        scrubbed = re.sub(r"\b(?:học\s*kỳ|kỳ|lớp|phần|tầng|cửa\s*số|bậc|lần|năm\s+học)\s*\d+\b", " ", scrubbed)
+        scrubbed = re.sub(r"\b(?:19|20)\d{2}\b", " ", scrubbed)
+        scrubbed = re.sub(r"\b(?:thang|hệ)\s+(?:điểm\s+)?(?:4|10|100)\b", " ", scrubbed)
+        nums = re.findall(r"(?<!\w)(\d{1,3}(?:[.,]\d{1,3})?)(?!\w)", scrubbed)
+        if len(nums) != 1:
+            return None
+        try:
+            score = float(nums[0].replace(",", "."))
+        except ValueError:
+            return None
+
+        def _fmt(v: float, decimals: int = 2) -> str:
+            if decimals == 0:
+                return str(int(v)) if v.is_integer() else f"{v:.1f}".replace(".", ",")
+            return f"{v:.{decimals}f}".replace(".", ",")
+
+        def _detect_asked_rank(text: str, *, drl: bool = False) -> str | None:
+            ranks = (
+                ("xuất sắc", "tốt", "giỏi", "khá", "trung bình", "yếu", "kém")
+                if drl
+                else ("trung bình khá", "xuất sắc", "giỏi", "khá", "trung bình")
+            )
+            for r in ranks:
+                if r == "trung bình" and re.search(r"điểm\s+trung\s+bình", text):
+                    cleaned = re.sub(r"điểm\s+trung\s+bình(?:\s+(?:chung|tích lũy))?", " ", text)
+                    if re.search(r"(?<!\w)trung bình(?!\w)", cleaned):
+                        return r
+                elif r == "tốt":
+                    cleaned = re.sub(r"tốt\s+nghiệp", " ", text)
+                    if re.search(r"(?<!\w)tốt(?!\w)", cleaned):
+                        return r
+                elif re.search(rf"(?<!\w){re.escape(r)}(?!\w)", text):
+                    return r
+            return None
+
+        # 1. Điểm rèn luyện (thang 100 — Điều 5, QĐ 1593)
+        if "rèn luyện" in q_low and 0.0 <= score <= 100.0:
+            if score >= 90:
+                rank, span_txt = "Xuất sắc", "từ 90 đến 100 điểm"
+            elif score >= 80:
+                rank, span_txt = "Tốt", "từ 80 đến dưới 90 điểm"
+            elif score >= 65:
+                rank, span_txt = "Khá", "từ 65 đến dưới 80 điểm"
+            elif score >= 50:
+                rank, span_txt = "Trung bình", "từ 50 đến dưới 65 điểm"
+            elif score >= 35:
+                rank, span_txt = "Yếu", "từ 35 đến dưới 50 điểm"
+            else:
+                rank, span_txt = "Kém", "dưới 35 điểm"
+
+            asked = _detect_asked_rank(q_low, drl=True)
+            prefix = ""
+            if asked:
+                if asked == "giỏi":
+                    prefix = (
+                        f"Lưu ý: Quy chế đánh giá kết quả rèn luyện của NEU không dùng bậc 'Giỏi' mà dùng bậc 'Tốt' "
+                        f"(80 đến dưới 90 điểm). "
+                    )
+                elif asked == rank.lower():
+                    prefix = "Đúng! "
+                else:
+                    prefix = f"Chưa đúng — không phải loại {asked.title()}. "
+
+            text = (
+                f"{prefix}Với **{_fmt(score, 0)} điểm rèn luyện**, kết quả rèn luyện được xếp loại **{rank}** "
+                f"({span_txt}, theo Điều 5 Quy chế đánh giá kết quả rèn luyện sinh viên NEU — QĐ 1593)."
+            )
+            with tracer.span("s1.score_calc") as sp:
+                sp["detail"] = f"DRL {score} -> {rank}"
+            return Answer(
+                text=text,
+                citations=["Quy_che_danh_gia_ket_qua_ren_luyen_SV_NEU_2018 p.3"],
+                path="S1",
+                intent="fact_lookup",
+                confidence=0.96,
+            )
+
+        # 2. Xếp loại tốt nghiệp / học lực theo GPA thang 4 (QĐ 712 / QĐ 389 / QĐ 1212)
+        if (
+            0.0 <= score <= 4.0
+            and any(k in q_low for k in ("tốt nghiệp", "xếp loại", "gpa", "tích lũy", "học lực", "bằng"))
+            and not any(k in q_low for k in ("điểm chữ", "qua môn", "trượt môn", "học phần"))
+        ):
+            s2 = round(score, 2)
+            legacy_cohort = cohort is not None and cohort <= 62
+            if legacy_cohort:
+                if cohort <= 60:
+                    reg_label = "QĐ 1212/QĐ-ĐHKTQD (áp dụng khóa K54–K60)"
+                    cite = "QD_1212_QD_DHKTQD_Quy_dinh_dao_tao_tin_chi_2012 p.33"
+                else:
+                    reg_label = "QĐ 389/QĐ-ĐHKTQD (áp dụng khóa K61–K62)"
+                    cite = "389-Quyche-Daotao-Daihoc-K61-62 p.15"
+            else:
+                reg_label = "QĐ 712/QĐ-ĐHKTQD (quy chế hiện hành từ khóa K63 trở đi)"
+                cite = "QD_712_2025_Quy_che_dao_tao_DHKTQD_Phan_1_Trang_1_33 p.20"
+
+            if s2 >= 3.60:
+                rank, span_txt = "Xuất sắc", "từ 3,60 đến 4,00"
+            elif s2 >= 3.20:
+                rank, span_txt = "Giỏi", "từ 3,20 đến 3,59"
+            elif s2 >= 2.50:
+                rank, span_txt = "Khá", "từ 2,50 đến 3,19"
+            elif legacy_cohort and s2 >= 2.25:
+                rank, span_txt = "Trung bình khá", "từ 2,25 đến 2,49"
+            elif s2 >= 2.00:
+                rank = "Trung bình"
+                span_txt = "từ 2,00 đến 2,24" if legacy_cohort else "từ 2,00 đến 2,49"
+            else:
+                rank, span_txt = "Chưa đủ điều kiện tốt nghiệp", "dưới 2,00"
+
+            asked = _detect_asked_rank(q_low, drl=False)
+            prefix = ""
+            if asked:
+                if asked == rank.lower():
+                    prefix = "Đúng! "
+                else:
+                    prefix = f"Chưa đúng (không phải loại {asked.title()}). "
+
+            caveat = (
+                " Lưu ý: hạng tốt nghiệp Xuất sắc hoặc Giỏi sẽ bị giảm đi 1 mức nếu khối lượng học phần phải học lại "
+                "vượt quá 5% tổng số tín chỉ toàn khóa hoặc sinh viên bị kỷ luật từ mức cảnh cáo trở lên."
+                if rank in ("Xuất sắc", "Giỏi")
+                else ""
+            )
+            text = (
+                f"{prefix}Với điểm trung bình tích lũy **{_fmt(s2, 2)}** (thang điểm 4), "
+                f"sinh viên được xếp loại tốt nghiệp **{rank}** (mức {span_txt} theo {reg_label}).{caveat}"
+            )
+            with tracer.span("s1.score_calc") as sp:
+                sp["detail"] = f"GPA {s2:.2f} (cohort={cohort}) -> {rank}"
+            return Answer(
+                text=text,
+                citations=[cite],
+                path="S1",
+                intent="fact_lookup",
+                confidence=0.96,
+            )
+
+        # 3. Quy đổi điểm học phần thang 10 -> điểm chữ & thang 4 (Điều 11, QĐ 712 p.13)
+        if (
+            0.0 <= score <= 10.0
+            and any(k in q_low for k in ("điểm chữ", "qua môn", "trượt môn", "đạt môn", "thang 4", "hệ 4", "quy đổi"))
+            and "tốt nghiệp" not in q_low
+        ):
+            s1 = round(score, 1)
+            if s1 >= 9.0:
+                letter, gpa4, passed, rng = "A+", "4,0", True, "9,0 đến 10"
+            elif s1 >= 8.5:
+                letter, gpa4, passed, rng = "A", "4,0", True, "8,5 đến 8,9"
+            elif s1 >= 8.0:
+                letter, gpa4, passed, rng = "B+", "3,5", True, "8,0 đến 8,4"
+            elif s1 >= 7.0:
+                letter, gpa4, passed, rng = "B", "3,0", True, "7,0 đến 7,9"
+            elif s1 >= 6.5:
+                letter, gpa4, passed, rng = "C+", "2,5", True, "6,5 đến 6,9"
+            elif s1 >= 5.5:
+                letter, gpa4, passed, rng = "C", "2,0", True, "5,5 đến 6,4"
+            elif s1 >= 5.0:
+                letter, gpa4, passed, rng = "D+", "1,5", True, "5,0 đến 5,4"
+            elif s1 >= 4.5:
+                letter, gpa4, passed, rng = "D", "1,0", True, "4,5 đến 4,9"
+            else:
+                letter, gpa4, passed, rng = "F", "0,0", False, "dưới 4,5"
+
+            status = "Đạt (qua môn)" if passed else "Không đạt (trượt môn — cần thi lại/học lại)"
+            text = (
+                f"Với điểm học phần **{_fmt(s1, 1)}** (thang điểm 10, khoảng {rng}), quy đổi theo Điều 11 "
+                f"QĐ 712/QĐ-ĐHKTQD là điểm chữ **{letter}** — tương đương **{gpa4}** (thang điểm 4) — **{status}**."
+            )
+            with tracer.span("s1.score_calc") as sp:
+                sp["detail"] = f"Grade10 {s1:.1f} -> {letter} ({gpa4})"
+            return Answer(
+                text=text,
+                citations=["QD_712_2025_Quy_che_dao_tao_DHKTQD_Phan_1_Trang_1_33 p.13"],
+                path="S1",
+                intent="fact_lookup",
+                confidence=0.96,
+            )
+
+        return None
+
     def _match_official_contact(self, question: str, p_route: float, tau: float) -> Answer | None:
         """Tra cứu trực tiếp Danh mục liên hệ công vụ chính thức (`official_contacts.json`) ở System 1."""
         q_low = question.lower()

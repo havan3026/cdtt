@@ -7,6 +7,7 @@ running a local Ollama model is impossible due to RAM limits. Local runs continu
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -17,14 +18,16 @@ from quycheneu.llm.ollama import LLMUnavailableError
 from quycheneu.types import Chunk
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
-GEMINI_FALLBACK_MODELS = ("gemini-3.8-flash", "gemini-3.8-flash-lite", "gemini-2.5-flash-lite")
-DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+GEMINI_FALLBACK_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+GROQ_FALLBACK_MODELS = ("openai/gpt-oss-120b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant", "qwen/qwen3-32b")
+_THINK_TAG = re.compile(r"<think>[\s\S]*?</think>\s*", re.IGNORECASE)
 
 
 def _resolve_cloud_model(configured: str, default: str) -> str:
     """Use the provider's free default model if `configured` is empty or still points to an Ollama/retired model."""
-    m = (configured or "").strip()
-    if not m or ":" in m or m.lower().startswith(("qwen2.5", "gemini-2.5", "gemini-1.5", "gemini-2.0")):
+    m = (configured or "").strip().lower()
+    if not m or ":" in m or m.startswith(("qwen2.5", "gemini-2.5", "gemini-1.5", "gemini-2.0")):
         return default
     return m
 
@@ -125,7 +128,7 @@ class GeminiReasoner:
             return self._chat(ANSWER_SYSTEM, user)
         except LLMUnavailableError as exc:
             msg = str(exc)
-            if any(code in msg for code in ("HTTP 503", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 504")):
+            if any(code in msg for code in ("HTTP 404", "HTTP 503", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 504")):
                 return ExtractiveReasoner().answer(question, chunks, history=history)
             raise
 
@@ -147,51 +150,67 @@ class GroqReasoner:
             raise LLMUnavailableError(
                 "Chưa cấu hình khóa API cho Groq Cloud (QUYCHENEU_API_KEY hoặc GROQ_API_KEY)."
             )
-        payload: dict = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            "temperature": 0.0,
-            "max_tokens": 512 if json_mode else 1500,
-        }
-        if json_mode:
-            payload["response_format"] = {"type": "json_object"}
-        req = urllib.request.Request(
-            "https://api.groq.com/openai/v1/chat/completions",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}",
-                "User-Agent": "quycheneu/1.0",
-            },
-        )
-        self.calls += 1
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            usage = data.get("usage") or {}
-            self.tokens += int(usage.get("total_tokens", 0))
-            return str(data["choices"][0]["message"]["content"]).strip()
-        except urllib.error.HTTPError as exc:
-            detail = ""
+        candidates_to_try = [self.model] + [m for m in GROQ_FALLBACK_MODELS if m != self.model]
+        last_exc: Exception | None = None
+        for attempt_idx, target_model in enumerate(candidates_to_try):
+            payload: dict = {
+                "model": target_model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                "temperature": 0.0,
+                "max_tokens": 512 if json_mode else 1500,
+            }
+            if json_mode:
+                payload["response_format"] = {"type": "json_object"}
+            req = urllib.request.Request(
+                "https://api.groq.com/openai/v1/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.api_key}",
+                    "User-Agent": "quycheneu/1.0",
+                },
+            )
+            self.calls += 1
             try:
-                err_obj = json.loads(exc.read().decode("utf-8", errors="replace"))
-                detail = (err_obj.get("error") or {}).get("message", "")
-            except Exception:
-                pass
-            raise LLMUnavailableError(
-                f"Groq Cloud API báo lỗi HTTP {exc.code} ({self.model}): {detail or exc.reason}"
-            ) from exc
-        except (urllib.error.URLError, TimeoutError, KeyError, ValueError) as exc:
-            raise LLMUnavailableError(f"Không kết nối được Groq Cloud API ({self.model}): {exc}") from exc
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                usage = data.get("usage") or {}
+                self.tokens += int(usage.get("total_tokens", 0))
+                content = str(data["choices"][0]["message"]["content"] or "").strip()
+                content = _THINK_TAG.sub("", content).strip()
+                return content or "I don't know based on your documents."
+            except urllib.error.HTTPError as exc:
+                detail = ""
+                try:
+                    err_obj = json.loads(exc.read().decode("utf-8", errors="replace"))
+                    detail = (err_obj.get("error") or {}).get("message", "")
+                except Exception:
+                    pass
+                last_exc = LLMUnavailableError(
+                    f"Groq Cloud API báo lỗi HTTP {exc.code} ({target_model}): {detail or exc.reason}"
+                )
+                # On unavailable model (404) or temporary rate-limit/overload (429/5xx), try next free Groq model
+                if exc.code in (404, 429, 500, 502, 503, 504) and attempt_idx + 1 < len(candidates_to_try):
+                    time.sleep(0.5 * (attempt_idx + 1))
+                    continue
+                raise last_exc from exc
+            except (urllib.error.URLError, TimeoutError, KeyError, ValueError) as exc:
+                last_exc = LLMUnavailableError(f"Không kết nối được Groq Cloud API ({target_model}): {exc}")
+                if attempt_idx + 1 < len(candidates_to_try):
+                    time.sleep(0.5)
+                    continue
+                raise last_exc from exc
+        assert last_exc is not None
+        raise last_exc
 
     def plan_queries(self, question: str) -> list[str]:
-        raw = self._chat(PLAN_SYSTEM, question, json_mode=True)
         try:
+            raw = self._chat(PLAN_SYSTEM, question, json_mode=True)
             queries = [q for q in json.loads(raw).get("queries", []) if isinstance(q, str) and q.strip()]
-        except (json.JSONDecodeError, AttributeError):
+        except (LLMUnavailableError, json.JSONDecodeError, AttributeError):
             queries = []
         return queries[:3] or [question]
 
@@ -206,4 +225,10 @@ class GroqReasoner:
             if history else ""
         )
         user = f"{ctx}Sources:\n{format_sources(chunks)}\n\nQuestion: {question}"
-        return self._chat(ANSWER_SYSTEM, user)
+        try:
+            return self._chat(ANSWER_SYSTEM, user)
+        except LLMUnavailableError as exc:
+            msg = str(exc)
+            if any(code in msg for code in ("HTTP 404", "HTTP 503", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 504")):
+                return ExtractiveReasoner().answer(question, chunks, history=history)
+            raise

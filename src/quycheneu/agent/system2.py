@@ -23,7 +23,7 @@ from quycheneu.observability import Tracer
 from quycheneu.storage import Database
 from quycheneu.types import Chunk, Fact, GuardVerdict
 
-_CITE_GROUP = re.compile(r"\[(?:(?:nguồn|source)\s*)?(\d+(?:\s*[,;]\s*\d+)*)\]", re.IGNORECASE)
+_CITE_GROUP = re.compile(r"[\[【](?:(?:nguồn|source)\s*)?(\d+(?:\s*[,;]\s*\d+)*)[\]】]", re.IGNORECASE)
 _NUM_TOKEN = re.compile(r"\d+(?:[.,]\d+)?")
 _ABSTENTION_PHRASES = (
     "i don't know",

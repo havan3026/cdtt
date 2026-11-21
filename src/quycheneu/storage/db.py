@@ -322,6 +322,8 @@ class Database:
         synonym_rules: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             (("xếp loại tốt nghiệp", "bằng giỏi", "bằng xuất sắc", "bằng khá", "bằng trung bình", "loại bằng"),
              ('"hạng tốt nghiệp"', '"xếp loại tốt nghiệp"', '"điểm trung bình"', '"xuất sắc"')),
+            (("giảm đi một mức", "giảm một mức", "hạ bằng", "tụt bằng", "hạ bậc", "hạ hạng"),
+             ('"giảm đi một mức"', '"xếp loại tốt nghiệp"', '"học lại"', '"vượt quá 5%"', '"cảnh cáo"')),
             (("rèn luyện", "đrl"),
              ('"phân loại kết quả rèn luyện"', '"kết quả rèn luyện"', '"điểm rèn luyện"', '"loại xuất sắc"')),
             (("rớt môn", "trượt môn", "nợ môn", "tạch môn", "thi lại"),

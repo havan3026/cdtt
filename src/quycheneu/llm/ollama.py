@@ -27,7 +27,7 @@ class OllamaReasoner:
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "stream": False,
-            "options": {"temperature": 0, "num_ctx": 2048, "num_predict": 120 if json_mode else 280},
+            "options": {"temperature": 0, "repeat_penalty": 1.15, "num_ctx": 2048, "num_predict": 120 if json_mode else 280},
         }
         if json_mode:
             payload["format"] = "json"

@@ -143,6 +143,22 @@ def test_student_shorthand_and_audience_ranking() -> None:
     # Shorthand DRL query resolves directly via System 1
     ans_drl = app.orchestrator.handle("bn đrl thì đc loại tốt")
     assert ans_drl.path == "S1" and "80" in ans_drl.text and "90" in ans_drl.text
+
+    # Deterministic System-1 numeric score classifier (GPA, DRL, Grade10)
+    a_372 = app.orchestrator.handle("3.72 tốt nghiệp loại xuất sắc chứ")
+    assert a_372.path == "S1" and "Đúng!" in a_372.text and "Xuất sắc" in a_372.text and "QD_712" in a_372.citations[0]
+    a_38 = app.orchestrator.handle("3.8 là tốt nghiệp loại gì")
+    assert a_38.path == "S1" and "Xuất sắc" in a_38.text
+    a_357 = app.orchestrator.handle("3.57 tốt nghiệp loại gì")
+    assert a_357.path == "S1" and "Giỏi" in a_357.text
+    a_k60 = app.orchestrator.handle("2.35 khóa K60 tốt nghiệp loại gì")
+    assert a_k60.path == "S1" and "Trung bình khá" in a_k60.text and "1212" in a_k60.citations[0]
+    a_drl85 = app.orchestrator.handle("85 điểm rèn luyện là loại gì")
+    assert a_drl85.path == "S1" and "Tốt" in a_drl85.text
+    a_pass = app.orchestrator.handle("4.3 có qua môn không")
+    assert a_pass.path == "S1" and "F" in a_pass.text and "Không đạt" in a_pass.text
+    a_grade = app.orchestrator.handle("8.6 là điểm chữ gì")
+    assert a_grade.path == "S1" and "**A**" in a_grade.text
     app.db.close()
 
 

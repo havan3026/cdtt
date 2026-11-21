@@ -72,7 +72,7 @@ _SUBJECT_ANCHOR = re.compile(
     r"tốt nghiệp|rèn luyện|đào tạo|tuyển sinh|kỳ thi|môn học|chương trình|luận văn|đề án|"
     r"liêm chính|điểm|lớp|ngoại ngữ|thực tập|lecture|seminar|toefl|ielts|acca|ects|"
     r"chuyển trường|chuyển ngành|bảo lưu|nghỉ học|thôi học|hoãn thi|thi bổ sung|phúc khảo|"
-    r"văn bằng|mật khẩu|học lại|cảnh báo|đình chỉ|thủ tục|hồ sơ|"
+    r"văn bằng|mật khẩu|học lại|cảnh báo|đình chỉ|thủ tục|hồ sơ|qua môn|trượt môn|đạt môn|xếp loại|"
     r"cgpa|sgpa|exam|course|semester|certificate|marksheet|transcript|project|skill)\b",
     _I,
 )
@@ -91,8 +91,9 @@ _QUESTION_NOISE = frozenset({
     "làm", "mới", "muốn", "để", "nên", "xem", "biết", "cho", "hỏi", "với", "thì",
 })
 _COMPLETE_Q = re.compile(
-    r"\b(?:bao nhiêu|khi nào|ở đâu|như thế nào|thế nào|là gì|gồm những gì|"
-    r"cần gì|làm gì|làm sao|có được\b.*\bkhông|có phải\b.*\bkhông)\b",
+    r"\b(?:bao nhiêu|khi nào|ở đâu|như thế nào|thế nào|là gì|loại gì|loại nào|điểm chữ gì|"
+    r"hạng gì|hạng nào|gồm những gì|cần gì|làm gì|làm sao|"
+    r"có\s+(?:được|phải|qua\s+môn|đạt|bị)\b.*\bkhông|chứ\s*\??$)\b",
     _I,
 )
 _DEMONSTRATIVE_STRIP = re.compile(r"\b(?:đó|này|ấy|nêu trên|vừa nêu|vừa rồi|ở trên)\b", _I)
@@ -165,12 +166,10 @@ def is_followup_question(question: str, turns: list[Turn]) -> bool:
     if _FOLLOWUP_PREFIX.search(q) or _FOLLOWUP_SUFFIX.search(q) or _ANAPHORA.search(q):
         return True
     toks = content_tokens(q)
-    if len(toks) <= 2:
-        return True
     if len(toks) <= 8 and _SHORT_PRONOUN.search(q):
         return True
     # Complete self-contained question with both an explicit subject and a question phrase
-    # (e.g. "bao nhiêu điểm thì được học bổng", "bao nhiêu điểm rèn luyện thì được loại tốt")
+    # (e.g. "bao nhiêu điểm thì được học bổng", "4.3 có qua môn không", "3.8 là tốt nghiệp loại gì")
     if _SUBJECT_ANCHOR.search(q) and _COMPLETE_Q.search(q):
         return False
     if len(toks) <= 3:
@@ -209,7 +208,7 @@ def _extract_anchor_terms(last: Turn, current_q: str, *, include_answer_entities
 
     subject_words: list[str] = []
     for tok in content_tokens(last.resolved_question):
-        if tok in cur_toks or tok in _QUESTION_NOISE or tok in conflict_toks:
+        if tok in cur_toks or tok in _QUESTION_NOISE or tok in conflict_toks or tok.isdigit():
             continue
         if tok not in subject_words:
             subject_words.append(tok)
