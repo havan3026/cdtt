@@ -19,7 +19,7 @@ ROUTE_PATTERNS: dict[str, list[tuple[re.Pattern[str], float]]] = {
     "fetch_doc": [
         (re.compile(r"\b(give|send|show|open|fetch|download|get)\b[^?]*\b(certificate|marksheet|grade card|"
                     r"document|pdf|file|copy|transcript|id card)\b", _I), 3.0),
-        (re.compile(r"\b(gửi|mở|tải|tải xuống|lấy|xuất|download|cho\s+(?:tôi|mình|em)\s+(?:xem|xin|tải|lấy)|"
+        (re.compile(r"\b(đưa|gửi|mở|tải|tải xuống|lấy|xuất|download|cho\s+(?:tôi|mình|em)\s+(?:xem|xin|tải|lấy|mở)|"
                     r"xem\s+bản\s+gốc)\b[^?]*\b(file|tệp|tài liệu|văn bản|bản gốc|quy chế|quyết định|"
                     r"quy định|công văn|thông tư|chỉ thị|kế hoạch|quy trình|hướng dẫn|đề án|"
                     r"bảng điểm|chứng chỉ|pdf|docx)\b", _I), 3.5),

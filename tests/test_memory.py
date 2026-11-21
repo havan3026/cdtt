@@ -296,6 +296,28 @@ def test_contextual_followups_and_slot_paradigms():
     assert r_it.is_followup
     assert "tin học" in r_it.resolved.lower() and "tiếng anh" not in r_it.resolved.lower()
 
+    # 4. Anaphoric document-fetch follow-ups ("đưa tôi tài liệu này", "đưa tôi để tôi mở", "tải file đó")
+    mem6 = ConversationMemory(max_turns=5)
+    q_tn = "điều kiện tốt nghiệp ở trang nào"
+    mem6.record(
+        q_tn, q_tn,
+        Answer(
+            text="Nêu tại Điều 18 trang 19 [1].",
+            citations=["QD_712_2025_Quy_che_dao_tao_DHKTQD_Phan_1_Trang_1_33 p.19"],
+            intent="explain",
+            path="S2",
+        ),
+    )
+    for fetch_q in ("đưa tôi tài liệu này", "đưa tôi để tôi mở", "tải file đó", "gửi mình bản gốc đi"):
+        r_f = mem6.resolve(fetch_q)
+        assert r_f.is_followup, f"Expected fetch follow-up for {fetch_q!r}"
+        assert r_f.inherited_intent == "fetch_doc"
+        assert "QD_712_2025_Quy_che_dao_tao_DHKTQD_Phan_1_Trang_1_33" in r_f.resolved
+    # Standalone explicit doc fetch MUST NOT be hijacked by prior citation
+    r_other_doc = mem6.resolve("Tải quy chế học bổng")
+    assert not r_other_doc.is_followup
+    assert "QD_712" not in r_other_doc.resolved
+
 
 if __name__ == "__main__":
     import tempfile

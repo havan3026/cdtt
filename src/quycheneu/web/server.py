@@ -23,6 +23,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import Cookie, Depends, FastAPI, File, Form, Header, HTTPException, Query, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, StreamingResponse
@@ -338,17 +339,36 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
             except LLMUnavailableError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+            session_docs = app.db.list_documents(session_id=payload.session_id)
+            docs_by_title = {d["title"]: d for d in session_docs}
+
             download_url = None
             download_name = None
             if ans.attachment and ans.path == "S1":
                 att = Path(ans.attachment)
-                if att.exists():
+                att_ok = att.exists() or (DEMO_DOCS_DIR / "library" / att.name).exists()
+                if att_ok:
                     # Locate matching doc_id so download goes through our safe authenticated endpoint
-                    for d in app.db.list_documents(session_id=payload.session_id):
+                    for d in session_docs:
                         if Path(d["path"]).name == att.name or d["title"] == att.stem:
-                            download_url = f"/api/user/docs/{d['id']}/download?session_id={payload.session_id}"
+                            qs = f"?session_id={payload.session_id}" if d["kind"] == "personal" else ""
+                            download_url = f"/api/user/docs/{d['id']}/download{qs}"
                             download_name = att.name
                             break
+
+            citation_links: list[dict[str, Any]] = []
+            for cite in ans.citations:
+                base_title = cite.rsplit(" p.", 1)[0].removesuffix(" (document)").strip()
+                doc_row = docs_by_title.get(base_title)
+                if doc_row is not None:
+                    qs = f"?session_id={payload.session_id}" if doc_row["kind"] == "personal" else ""
+                    citation_links.append({
+                        "label": cite,
+                        "download_url": f"/api/user/docs/{doc_row['id']}/download{qs}",
+                        "filename": Path(doc_row["path"]).name,
+                    })
+                else:
+                    citation_links.append({"label": cite, "download_url": None, "filename": None})
 
             grounding_verdict = next((v for v in ans.guard_verdicts if v.guard == "grounding"), None)
             grounding_score = round(grounding_verdict.score, 3) if grounding_verdict is not None else None
@@ -356,6 +376,7 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
             return {
                 "text": ans.text,
                 "citations": ans.citations,
+                "citation_links": citation_links,
                 "path": ans.path,
                 "intent": ans.intent,
                 "confidence": round(ans.confidence, 3),
@@ -462,7 +483,7 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
                 return StreamingResponse(
                     io.BytesIO(data),
                     media_type="application/octet-stream",
-                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{fname}"},
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(fname)}"},
                 )
             p = Path(doc["path"])
             if not p.exists():

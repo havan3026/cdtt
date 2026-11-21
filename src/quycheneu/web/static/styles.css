@@ -287,6 +287,24 @@ html, body {
   border: 1px solid #c9ddf7;
   font-weight: 600;
 }
+a.cite-chip.cite-link {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+}
+a.cite-chip.cite-link:hover {
+  background: #d6e8fc;
+  border-color: var(--neu-blue);
+  color: var(--neu-navy);
+  transform: translateY(-1px);
+}
+.cite-dl {
+  font-size: 11px;
+  color: var(--neu-blue);
+}
 .msg-meta {
   display: flex;
   flex-wrap: wrap;

@@ -37,7 +37,17 @@ def test_student_portal_and_admin_rbac():
     assert r1["path"] == "S1"
     assert "80" in r1["text"] and "90" in r1["text"]
     assert r1["citations"] == ["Quy_che_danh_gia_ket_qua_ren_luyen_SV_NEU_2018 p.3"]
+    assert r1["citation_links"] and r1["citation_links"][0]["download_url"]
+    assert client.get(r1["citation_links"][0]["download_url"]).status_code == 200
     assert r1["version_note"] is None
+
+    # Natural follow-up document fetch ("đưa tôi tài liệu này" / "đưa tôi để tôi mở") -> S1 fetch_doc with download_url
+    r_dl = client.post("/api/chat", json={"question": "đưa tôi tài liệu này", "session_id": sess}).json()
+    assert r_dl["path"] == "S1" and r_dl["intent"] == "fetch_doc"
+    assert r_dl["download_url"] and client.get(r_dl["download_url"]).status_code == 200
+    assert "ren_luyen" in (r_dl["download_name"] or "").lower()
+    r_dl2 = client.post("/api/chat", json={"question": "đưa tôi để tôi mở", "session_id": sess}).json()
+    assert r_dl2["path"] == "S1" and r_dl2["intent"] == "fetch_doc" and r_dl2["download_url"]
 
     r2 = client.post("/api/chat", json={"question": "bao nhiêu điểm rèn luyện thì được giỏi", "session_id": sess}).json()
     assert r2["path"] == "S1"

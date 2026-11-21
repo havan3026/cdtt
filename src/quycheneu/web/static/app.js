@@ -273,9 +273,16 @@
     if (data.download_url) {
       html += `<div style="margin-top:10px;"><a class="btn btn-primary btn-sm" href="${esc(data.download_url)}" target="_blank">⬇️ Tải văn bản gốc: ${esc(data.download_name || "file")}</a></div>`;
     }
-    if (data.citations && data.citations.length) {
+    const citeItems = (data.citation_links && data.citation_links.length)
+      ? data.citation_links
+      : (data.citations || []).map((c) => ({ label: c, download_url: null, filename: null }));
+    if (citeItems.length) {
       html += `<div class="citations-bar"><span style="font-size:12px;font-weight:700;color:var(--text-muted);align-self:center;">Nguồn trích dẫn:</span>` +
-        data.citations.map((c) => `<span class="cite-chip">📄 ${esc(c)}</span>`).join("") +
+        citeItems.map((c) =>
+          c.download_url
+            ? `<a class="cite-chip cite-link" href="${esc(c.download_url)}" target="_blank" download title="Bấm để tải văn bản gốc: ${esc(c.filename || c.label)}">📄 ${esc(c.label)} <span class="cite-dl">⬇</span></a>`
+            : `<span class="cite-chip">📄 ${esc(c.label)}</span>`
+        ).join("") +
         `</div>`;
     }
     if (data.version_note) {

@@ -196,6 +196,16 @@ _GREETING_OR_ACK = re.compile(
     r"cảm\s+ơn(?:\s+(?:bạn|nhiều|ad|nhé|ạ))?|thanks?(?:\s+you)?|ok(?:e|ay)?|được\s+rồi)\s*[!.?]*\s*$",
     _I,
 )
+_DOC_FETCH_FOLLOWUP = re.compile(
+    r"^\s*(?:(?:hãy|vui\s+lòng|cho\s+(?:tôi|mình|em)|giúp\s+(?:tôi|mình|em))\s+)?"
+    r"(?:đưa|gửi|mở|tải(?:\s+xuống)?|lấy|xuất|xem|xin|download|open|send|fetch)\b"
+    r"(?:\s+(?:cho\s+)?(?:tôi|mình|em))?"
+    r"(?:\s+(?:xem|mở|tải(?:\s+xuống)?|lấy|đọc|giúp|với|để\s+(?:tôi|mình|em)\s+(?:mở|xem|tải|đọc)))*"
+    r"(?:\s+(?:file|tệp|tài\s+liệu|văn\s+bản|bản\s+gốc|quy\s+chế|quyết\s+định|quy\s+định|thông\s+tư|công\s+văn|đề\s+án|quy\s+trình|nó))?"
+    r"(?:\s+(?:đó|này|ấy|trên|nêu\s+trên|vừa\s+nêu|vừa\s+rồi|vừa\s+trích\s+dẫn))?"
+    r"(?:\s+(?:để\s+(?:tôi|mình|em)\s+(?:mở|xem|tải|đọc)|giúp(?:\s+(?:tôi|mình|em))?|với|đi|nhé|ạ))*\s*[?!.]*\s*$",
+    _I,
+)
 _WH_COMPLETE_Q = re.compile(
     r"\b(?:bao nhiêu|bao giờ|khi nào|lúc nào|đợt nào|ngày nào|năm nào|tháng nào|tuần nào|"
     r"bao lâu|mấy\s+(?:giờ|tín chỉ|tuần|tháng|năm|lần|buổi|kỳ|học kỳ|điểm|môn|bậc|mức|loại|hạng|trăm|triệu)|"
@@ -490,6 +500,30 @@ class ConversationMemory:
             )
 
         last = self.turns[-1]
+
+        # Special case: anaphoric document download/open request ("đưa tôi tài liệu này", "tải file đó",
+        # "đưa tôi để tôi mở") -> resolve directly to the document cited in the previous turn for System-1 fetch_doc.
+        if _DOC_FETCH_FOLLOWUP.search(q):
+            cited_doc = None
+            for t in reversed(self.turns):
+                for cite in t.citations:
+                    cand = cite.rsplit(" p.", 1)[0].removesuffix(" (document)").strip()
+                    if cand and not cand.lower().startswith(("danh mục liên hệ", "knowledge graph")):
+                        cited_doc = cand
+                        break
+                if cited_doc:
+                    break
+            if cited_doc:
+                resolved = f"Tải file văn bản gốc {cited_doc}"
+                return MemoryResolution(
+                    original=q,
+                    resolved=resolved,
+                    is_followup=True,
+                    inherited_intent="fetch_doc",
+                    context_summary=self._format_context(limit=1),
+                    cohort=active_cohort,
+                    detail=f"nối ngữ cảnh (tải văn bản vừa trích dẫn): '{cited_doc}'",
+                )
 
         # Special case: user replies only with their cohort to clarify the previous question (e.g. "Mình khóa K60", "Còn K60 thì sao?")
         cleaned = _FILLER_STRIP.sub(" ", q).strip(" ?.,!")
