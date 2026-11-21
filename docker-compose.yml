@@ -7,6 +7,9 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      - QUYCHENEU_DATA_DIR=/app/.quycheneu/data
+      - QUYCHENEU_OLLAMA_URL=http://ollama:11434
     ports:
       - "${PORT:-7860}:${PORT:-7860}"
     volumes:

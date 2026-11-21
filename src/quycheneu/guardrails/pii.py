@@ -120,7 +120,10 @@ def _load_contacts_cached(path_str: str) -> tuple[OfficialContact, ...]:
 
 def default_contacts_path() -> Path:
     env_p = os.environ.get("QUYCHENEU_CONTACTS_FILE", "").strip()
-    return Path(env_p) if env_p else _REPO_CONTACTS_FILE
+    if not env_p:
+        return _REPO_CONTACTS_FILE
+    p = Path(env_p)
+    return p if p.is_absolute() else (Path(__file__).resolve().parents[3] / p).resolve()
 
 
 def load_official_contacts(path: Path | None = None) -> list[OfficialContact]:
