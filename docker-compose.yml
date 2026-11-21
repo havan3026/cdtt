@@ -1,0 +1,52 @@
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: quycheneu-web
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${PORT:-7860}:${PORT:-7860}"
+    volumes:
+      - quycheneu_data:/app/.quycheneu
+      - ./docs:/app/docs:ro
+      - ./evals:/app/evals:ro
+    depends_on:
+      - ollama
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request, os; port = os.environ.get('PORT', '7860'); urllib.request.urlopen(f'http://localhost:{port}/api/public/info')",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: quycheneu-ollama
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_models:/root/.ollama
+    # Nếu máy có GPU NVIDIA, có thể bỏ comment đoạn dưới đây:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+volumes:
+  quycheneu_data:
+    name: quycheneu_data
+  ollama_models:
+    name: quycheneu_ollama_models
