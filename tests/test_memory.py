@@ -162,6 +162,95 @@ def test_complete_short_question_not_polluted_by_memory():
     assert "làm mới" not in r3.resolved.lower()
 
 
+def test_casual_prefix_topic_shift_not_polluted():
+    """Casual 'thế còn ...' / 'còn ...' introducing a brand-new topic MUST NOT inherit prior turn context."""
+    mem = ConversationMemory(max_turns=5)
+    q1 = "học phí trường bao nhiêu vậy"
+    mem.record(q1, q1, Answer(text="Học phí dự kiến 18 đến 25 triệu đồng/năm [1].", intent="fact_lookup", path="S2"))
+
+    # Exact regression from production UI: "thế còn bao giờ mới được làm khóa luận"
+    r2 = mem.resolve("thế còn bao giờ mới được làm khóa luận")
+    assert not r2.is_followup, f"Expected topic shift, got follow-up: {r2.resolved!r}"
+    assert r2.resolved == "thế còn bao giờ mới được làm khóa luận"
+    assert r2.context_summary == ""
+    assert "học phí" not in r2.resolved.lower()
+    assert "vậy" not in r2.resolved.lower()
+
+    # Open-domain topic outside _SUBJECT_ANCHOR with WH-question also breaks topic cleanly
+    r_open = mem.resolve("thế còn thư viện mở cửa lúc mấy giờ?")
+    assert not r_open.is_followup, f"Expected open-domain topic shift, got: {r_open.resolved!r}"
+    assert r_open.context_summary == ""
+
+    # Elliptical new unrelated domain topic ("thế còn khóa luận thì sao?") also avoids "(học phí)" pollution
+    r_ellip_new = mem.resolve("thế còn khóa luận thì sao?")
+    assert not r_ellip_new.is_followup, f"Expected topic shift, got: {r_ellip_new.resolved!r}"
+    assert r_ellip_new.context_summary == ""
+
+    # Shared syllable "học" ("học phí" vs "học bổng") MUST NOT leak history context across topics
+    r_hb = mem.resolve("học bổng trường bao nhiêu vậy")
+    assert not r_hb.is_followup
+    assert r_hb.context_summary == ""
+
+    # Genuine follow-up on học phí STILL works cleanly and strips conversational filler "vậy"
+    r_pay = mem.resolve("nộp ở đâu?")
+    assert r_pay.is_followup
+    assert "học phí" in r_pay.resolved.lower()
+    assert "vậy" not in r_pay.resolved.lower()
+
+    r_late = mem.resolve("thế còn nộp muộn có bị phạt không?")
+    assert r_late.is_followup
+    assert "học phí" in r_late.resolved.lower()
+
+    # Preposition "trên" and deictic "học kỳ này" MUST NOT trigger false pronoun follow-up
+    r_prep = mem.resolve("điểm trên 3.6 là tốt nghiệp loại gì?")
+    assert not r_prep.is_followup
+    r_deictic = mem.resolve("học kỳ này đăng ký tối đa bao nhiêu tín chỉ?")
+    assert not r_deictic.is_followup
+
+
+def test_contextual_followups_and_slot_paradigms():
+    """Verify generic-noun follow-ups, conditional follow-ups, and capstone/program/grad_req slot substitutions."""
+    # 1. Generic aspect follow-ups ("Nộp hồ sơ ở đâu?", "Thời gian giải quyết bao lâu?") inherit prior procedure
+    mem = ConversationMemory(max_turns=5)
+    q1 = "Thủ tục xin nghỉ học tạm thời cần điều kiện gì?"
+    mem.record(q1, q1, Answer(text="Cần có lý do chính đáng và đơn xin nghỉ [1].", intent="explain", path="S2"))
+    r_where = mem.resolve("Nộp hồ sơ ở đâu?")
+    assert r_where.is_followup and "nghỉ học" in r_where.resolved.lower()
+    r_time = mem.resolve("Thế còn thời gian giải quyết mất bao lâu?")
+    assert r_time.is_followup and "nghỉ học" in r_time.resolved.lower()
+
+    # 2. Conditional "what if" follow-up inherits prior topic ("học bổng")
+    mem2 = ConversationMemory(max_turns=5)
+    q_hb = "Điều kiện xét học bổng khuyến khích học tập là gì?"
+    mem2.record(q_hb, q_hb, Answer(text="ĐTB >= 7,0 và ĐRL >= 65 [1].", intent="explain", path="S2"))
+    r_cond = mem2.resolve("Thế còn nếu bị kỷ luật thì sao?")
+    assert r_cond.is_followup and "học bổng" in r_cond.resolved.lower()
+    r_need_pts = mem2.resolve("Cần bao nhiêu điểm?")
+    assert r_need_pts.is_followup and "học bổng" in r_need_pts.resolved.lower()
+
+    # 3. Slot substitution across capstone, program, and graduation requirements
+    mem3 = ConversationMemory(max_turns=5)
+    q_kl = "Điều kiện làm khóa luận tốt nghiệp là gì?"
+    mem3.record(q_kl, q_kl, Answer(text="Tích lũy >= 75% tín chỉ [1].", intent="explain", path="S2"))
+    r_cd = mem3.resolve("Thế còn chuyên đề thực tập thì sao?")
+    assert r_cd.is_followup
+    assert "chuyên đề thực tập" in r_cd.resolved.lower() and "khóa luận" not in r_cd.resolved.lower()
+
+    mem4 = ConversationMemory(max_turns=5)
+    q_hp = "Học phí chương trình chuẩn năm 2025 là bao nhiêu?"
+    mem4.record(q_hp, q_hp, Answer(text="18-25 triệu [1].", intent="fact_lookup", path="S2"))
+    r_tt = mem4.resolve("Thế còn chương trình tiên tiến thì sao?")
+    assert r_tt.is_followup
+    assert "chương trình tiên tiến" in r_tt.resolved.lower() and "chương trình chuẩn" not in r_tt.resolved.lower()
+
+    mem5 = ConversationMemory(max_turns=5)
+    q_eng = "Chuẩn đầu ra tiếng Anh cần chứng chỉ gì?"
+    mem5.record(q_eng, q_eng, Answer(text="Bậc 4 / IELTS 5.5 [1].", intent="fact_lookup", path="S2"))
+    r_it = mem5.resolve("Thế còn tin học thì sao?")
+    assert r_it.is_followup
+    assert "tin học" in r_it.resolved.lower() and "tiếng anh" not in r_it.resolved.lower()
+
+
 if __name__ == "__main__":
     import tempfile
 
@@ -170,8 +259,10 @@ if __name__ == "__main__":
     test_chained_slot_substitution()
     test_anaphora_and_entity_carryover()
     test_complete_short_question_not_polluted_by_memory()
+    test_casual_prefix_topic_shift_not_polluted()
+    test_contextual_followups_and_slot_paradigms()
     with tempfile.TemporaryDirectory() as tmp:
         test_blocked_and_idk_not_recorded_and_no_winerror32(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         test_eval_stateless_by_default(Path(tmp))
-    print("All 7 memory test suites passed!")
+    print("All 9 memory test suites passed!")

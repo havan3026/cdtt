@@ -119,7 +119,8 @@ class GeminiReasoner:
 
             return IDK
         ctx = (
-            "Recent conversation context (for reference only; cite ONLY the numbered sources below):\n"
+            "Recent conversation context (for reference only; answer ONLY the current Question below, "
+            "do NOT repeat answers to previous questions, and cite ONLY the numbered sources below):\n"
             f"{history}\n\n"
             if history else ""
         )
@@ -220,7 +221,8 @@ class GroqReasoner:
 
             return IDK
         ctx = (
-            "Recent conversation context (for reference only; cite ONLY the numbered sources below):\n"
+            "Recent conversation context (for reference only; answer ONLY the current Question below, "
+            "do NOT repeat answers to previous questions, and cite ONLY the numbered sources below):\n"
             f"{history}\n\n"
             if history else ""
         )

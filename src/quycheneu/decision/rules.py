@@ -25,7 +25,7 @@ ROUTE_PATTERNS: dict[str, list[tuple[re.Pattern[str], float]]] = {
                     r"bảng điểm|chứng chỉ|pdf|docx)\b", _I), 3.5),
     ],
     "fact_lookup": [
-        (re.compile(r"\b(bao nhiêu|khi nào|mấy|ngày nào|năm nào|số mấy|bao lâu|ở mức nào|bậc nào|"
+        (re.compile(r"\b(bao nhiêu|khi nào|bao giờ|lúc nào|mấy|ngày nào|năm nào|số mấy|bao lâu|ở mức nào|bậc nào|"
                     r"trong khoảng nào|khoảng nào|điểm chữ nào|chữ gì|ký hiệu nào|ký hiệu gì|"
                     r"chứng chỉ[^?]*nào|hành vi nào)\b", _I), 2.5),
         (re.compile(r"\b(thông tin liên hệ|thông tin liên lạc|liên hệ|liên lạc|địa chỉ email|email|mail|"

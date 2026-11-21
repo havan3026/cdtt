@@ -42,39 +42,107 @@ SLOT_GROUPS: dict[str, tuple[str, ...]] = {
         "ký hiệu r", "ký hiệu i", "ký hiệu m", "ký hiệu p",
     ),
     "level": ("bậc 1", "bậc 2", "bậc 3", "bậc 4", "bậc 5", "bậc 6"),
+    "program": (
+        "chương trình tiên tiến", "chương trình chất lượng cao", "chương trình chính quy",
+        "chương trình chuẩn", "chương trình đại trà", "chương trình pohe", "chương trình aep",
+        "chương trình bằng tiếng anh", "chương trình bằng tiếng việt",
+        "chất lượng cao", "tiên tiến", "đại trà", "văn bằng 2", "liên thông", "từ xa",
+        "pohe", "aep", "clc",
+    ),
+    "capstone": (
+        "khóa luận tốt nghiệp", "thực tập tốt nghiệp", "chuyên đề thực tập", "chuyên đề thực tế",
+        "khóa luận", "luận văn", "đề án", "tiểu luận",
+    ),
+    "cert": (
+        "toefl ibt home edition", "toefl ibt", "toefl", "ielts", "toeic",
+        "aptis", "vstep", "cambridge", "mos", "ic3", "acca",
+    ),
+    "grad_req": (
+        "giáo dục quốc phòng", "giáo dục thể chất",
+        "tiếng anh", "ngoại ngữ", "tin học", "gdqp", "quốc phòng", "thể chất",
+    ),
     "cohort": tuple(f"k{c}" for c in range(70, 49, -1)) + tuple(f"khóa {c}" for c in range(70, 49, -1)),
 }
 
 _RANGE_RE = re.compile(r"từ\s+\d+[.,]?\d*\s+đến\s+(?:dưới\s+)?\d+[.,]?\d*", _I)
 
-_FOLLOWUP_PREFIX = re.compile(
-    r"^\s*(?:thế còn|vậy còn|còn đối với|còn về|còn nếu|còn khi|còn ở|còn như|còn|"
-    r"thế thì|vậy thì|thế nếu|vậy nếu|ngoài ra|tiếp theo|thêm nữa|cụ thể hơn|rõ hơn|"
-    r"chi tiết hơn|giải thích thêm|what about|how about|and what|and for|what if)\b",
+_ELABORATION_PREFIX = re.compile(
+    r"^\s*(?:cụ thể hơn|rõ hơn|chi tiết hơn|giải thích thêm|nói rõ hơn|nói thêm|thêm nữa|kể thêm)\b",
     _I,
 )
-_FOLLOWUP_SUFFIX = re.compile(
-    r"\b(?:thì sao|ra sao|như vậy không|thế nào nhỉ|nữa không|gì nữa|chi tiết hơn|rõ hơn|cụ thể hơn)\s*\??\s*$",
+_TRANSITION_PREFIX = re.compile(
+    r"^\s*(?:thế còn|vậy còn|còn đối với|còn về|còn nếu|còn khi|còn ở|còn như|còn|"
+    r"thế thì|vậy thì|thế nếu|vậy nếu|ngoài ra|tiếp theo|"
+    r"what about|how about|and what|and for|what if)\b",
+    _I,
+)
+_CONDITIONAL_FOLLOWUP = re.compile(
+    r"^\s*(?:(?:thế|vậy|còn)\s+(?:nếu|khi)|nếu|what\s+if)\b|\b(?:nếu\s+bị|khi\s+bị)\b",
+    _I,
+)
+_ELABORATION_SUFFIX = re.compile(
+    r"\b(?:như vậy không|như thế không|nữa không|gì nữa|thêm không|"
+    r"chi tiết hơn|rõ hơn|cụ thể hơn|giải thích thêm)\s*\??\s*$",
+    _I,
+)
+_CONTRAST_SUFFIX = re.compile(
+    r"\b(?:thì sao|ra sao|thế nào nhỉ)\s*\??\s*$",
     _I,
 )
 _ANAPHORA = re.compile(
     r"\b(?:quyết định|quy chế|quy định|văn bản|học phần|chứng chỉ|trường hợp|điều kiện|"
-    r"mức|loại|hạng|bậc|kỳ|năm|lớp|môn|ngành|chương trình|hình thức|hành vi|điểm|khoản|điều)"
-    r"\s+(?:đó|này|ấy|trên|nêu trên|vừa nêu|vừa rồi)\b"
-    r"|\b(?:nêu trên|vừa nêu|vừa rồi|ở trên|như vậy|như thế|đó thì|nó có|nó được|nó bị|nó là)\b"
+    r"mức|loại|hạng|bậc|lớp|môn|ngành|chương trình|hình thức|hành vi|điểm|khoản|điều|"
+    r"thủ tục|hồ sơ|khoản phí|mức phí|học bổng|khóa luận)"
+    r"\s+(?:đó|này|ấy|nêu trên|vừa nêu|vừa rồi)\b"
+    r"|\b(?:quyết định|quy chế|quy định|văn bản|chứng chỉ|trường hợp|điều kiện|thủ tục|hồ sơ|hình thức|hành vi|khoản|điều)"
+    r"\s+trên(?!\s+(?:\d|bao\s+nhiêu|mấy|hệ\s+thống|cổng|trang|thang|hệ|web|mạng|psc|uis))\b"
+    r"|\b(?:kỳ|học kỳ|năm)\s+(?:đó|ấy|nêu trên|vừa nêu|vừa rồi)\b"
+    r"|\b(?:nêu trên|vừa nêu|vừa rồi|ở trên|bên trên|phía trên|như vậy|như thế|đó thì|"
+    r"cái đó|cái này|việc đó|việc này|nó có|nó được|nó bị|nó là|nó mất|nó cần)\b"
     r"|\b(?:that|this|those|these)\s+(?:course|document|certificate|exam|rule|decision|grade|semester|case)\b",
     _I,
 )
-_SHORT_PRONOUN = re.compile(r"\b(?:đó|này|ấy|nó|chúng|trên|it|its|that|this|those|these|they|them)\b", _I)
+# Exclude bare "trên" (commonly a preposition: "trên 80 điểm", "trên hệ thống PSC-UIS"),
+# first-person plural "chúng em/tôi/ta/mình", and deictic "kỳ này / năm này / trường này".
+_SHORT_PRONOUN = re.compile(
+    r"\b(?:đó|(?<!kỳ\s)(?<!năm\s)(?<!trường\s)này|ấy|nó|"
+    r"chúng(?!\s+(?:em|tôi|ta|mình))|it|its|that|this|those|these|they|them)\b",
+    _I,
+)
 
+# Specific, self-contained NEU domain topics (intentionally excludes generic aspect/meta words
+# like bare "sinh viên", "thủ tục", "hồ sơ", "điểm", "xếp loại", "quy định", "quy chế", "lệ phí",
+# "email", "liên hệ" so contextual follow-ups such as "Nộp hồ sơ ở đâu?" or "Cần bao nhiêu điểm?"
+# still inherit the prior turn's topic).
 _SUBJECT_ANCHOR = re.compile(
-    r"\b(?:sinh viên|học phần|tín chỉ|chứng chỉ|quy chế|quy định|quyết định|học bổng|"
-    r"tốt nghiệp|rèn luyện|đào tạo|tuyển sinh|kỳ thi|môn học|chương trình|luận văn|đề án|"
-    r"liêm chính|điểm|lớp|ngoại ngữ|thực tập|lecture|seminar|toefl|ielts|acca|ects|"
-    r"chuyển trường|chuyển ngành|bảo lưu|nghỉ học|thôi học|hoãn thi|thi bổ sung|phúc khảo|"
-    r"văn bằng|mật khẩu|học lại|cảnh báo|đình chỉ|thủ tục|hồ sơ|qua môn|trượt môn|đạt môn|xếp loại|"
-    r"học phí|lệ phí|chi phí|chỉ tiêu|tài chính|ký túc xá|bảo hiểm|"
-    r"cgpa|sgpa|exam|course|semester|certificate|marksheet|transcript|project|skill)\b",
+    r"\b(?:"
+    r"khóa luận|luận văn|đề án|tiểu luận|đồ án|chuyên đề(?:\s+thực tập|\s+thực tế)?|thực tập|bảo vệ|"
+    r"tốt nghiệp|rèn luyện|đào tạo|tuyển sinh|học bổng|miễn giảm|trợ cấp|"
+    r"học phí|lệ phí\s+(?:thi|phúc khảo|xét tuyển|cấp bằng|nhập học|học lại)|chỉ tiêu|tài chính|ký túc xá|bảo hiểm|"
+    r"tín chỉ|chứng chỉ|chuẩn đầu ra|ngoại ngữ|tiếng anh|tin học|gdqp|quốc phòng|thể chất|quân sự|"
+    r"liêm chính|đạo văn|trùng lặp|giáo trình|tài liệu giảng dạy|"
+    r"kỳ thi|lịch thi|phòng thi|hoãn thi|thi bổ sung|thi phụ|thi lại|cấm thi|dự thi|phúc khảo|đình chỉ|"
+    r"lecture|seminar|toefl|ielts|toeic|aptis|vstep|acca|ects|mos|ic3|turnitin|"
+    r"chuyển trường|chuyển ngành|chuyển đổi|công nhận kết quả|bảo lưu|nghỉ học|tạm dừng|thôi học|đuổi học|tiếp nhận|"
+    r"văn bằng|bằng tốt nghiệp|bảng điểm|giấy chứng nhận|một cửa|cửa số 10|mật khẩu|tài khoản|psc|uis|"
+    r"học lại|học cải thiện|học vượt|học ghép|học cùng lúc|hai chương trình|chương trình thứ\s+(?:hai|2)|song bằng|liên thông|"
+    r"đăng ký học(?:\s+phần)?|đăng ký tín chỉ|rút học phần|hủy học phần|thời khóa biểu|kế hoạch đào tạo|"
+    r"học phần\s+(?:tiên quyết|tương đương|thay thế|bắt buộc|tự chọn|học trước)|"
+    r"cảnh báo|kỷ luật|qua môn|trượt môn|rớt môn|nợ môn|đạt môn|tạch môn|miễn học|miễn thi|"
+    r"điểm rèn luyện|điểm trung bình|điểm chữ|điểm chuẩn|điểm danh|chuyên cần|thang điểm|hệ điểm|"
+    r"xếp loại\s+(?:tốt nghiệp|rèn luyện|học lực)|hạng tốt nghiệp|bằng\s+(?:giỏi|khá|xuất sắc|trung bình)|"
+    r"chương trình\s+(?:tiên tiến|chất lượng cao|chính quy|chuẩn|đào tạo|đại trà)|"
+    r"aep|pohe|clc|thạc sĩ|tiến sĩ|sau đại học|mở ngành|"
+    r"phòng\s+(?:quản lý|đào tạo|khảo thí|tài chính|công tác)|ctsv|qldt|"
+    r"quy chế\s+(?:đào tạo|học bổng|rèn luyện|công tác)|hồ sơ tuyển sinh|thắc mắc về điểm|"
+    r"(?:quyết định|qđ|thông tư|công văn)\s*(?:số\s*)?\d+|"
+    r"cgpa|sgpa|gpa|exam|course|semester|certificate|marksheet|transcript|project|skill|tuition|thesis|scholarship"
+    r")\b",
+    _I,
+)
+_PROGRAM_QUALIFIER = re.compile(
+    r"\b(?:chương trình\s+(?:tiên tiến|chất lượng cao|pohe|aep|chuẩn|đại trà|bằng tiếng anh)|"
+    r"tiên tiến|chất lượng cao|pohe|aep|clc|thạc sĩ|tiến sĩ|sau đại học|văn bằng 2|liên thông|từ xa)\b",
     _I,
 )
 
@@ -86,15 +154,59 @@ _FILLER_STRIP = re.compile(
 )
 _SLOT_PREFIX_WORDS = frozenset({"loại", "hạng", "mức", "bậc", "sinh", "viên", "học", "phần", "lớp", "điểm", "ký", "hiệu"})
 _QUESTION_NOISE = frozenset({
-    "bao", "nhiêu", "khoảng", "ứng", "tương", "nghĩa", "ký", "hiệu", "chữ", "mấy",
-    "số", "ngày", "tháng", "lâu", "đâu", "sao", "thế", "nào", "gì", "ai", "những",
-    "gồm", "được", "phải", "cần", "trong", "trên", "dưới", "theo", "như", "của",
-    "làm", "mới", "muốn", "để", "nên", "xem", "biết", "cho", "hỏi", "với", "thì",
+    # Interrogatives, quantifiers, and temporal/spatial question words
+    "bao", "nhiêu", "giờ", "lúc", "khoảng", "ứng", "tương", "nghĩa", "ký", "hiệu", "chữ", "mấy",
+    "số", "ngày", "tháng", "lâu", "đâu", "sao", "thế", "nào", "gì", "ai", "những", "nữa", "thêm",
+    # Conversational modal particles, pronouns & politeness fillers (avoid leaking "vậy", "nhỉ", "ạ", "mình", "em"...)
+    "vậy", "nhỉ", "nhé", "nha", "ơi", "chứ", "hả", "ha", "đấy", "đây", "thôi", "luôn",
+    "mình", "em", "tớ", "anh", "chị", "ad", "admin", "thầy", "cô", "hộ", "giúp", "xin",
+    "vui", "lòng", "cảm", "ơn", "bạn", "tôi",
+    # Function words, light verbs & connectives
+    "gồm", "được", "phải", "cần", "trong", "trên", "dưới", "theo", "như", "của", "về",
+    "làm", "mới", "muốn", "để", "nên", "xem", "biết", "cho", "hỏi", "với", "thì", "còn",
+    "vẫn", "đang", "đã", "sẽ", "cũng", "rất", "quá", "lắm", "hơn", "nhất", "hay", "hoặc",
+    "nhưng", "mà", "nếu", "tại", "vì", "do", "khi", "từ", "bị", "đi", "vào", "lên", "xuống",
+    "ngoài", "khác", "giải", "thích", "trình", "bày", "nêu", "nói", "chưa", "có", "không",
 })
+# Generic academic/procedural nouns and condition/consequence words that often appear in
+# context-dependent follow-ups ("Nộp hồ sơ ở đâu?", "Thời gian giải quyết bao lâu?",
+# "Trường hợp nào thì bị giảm đi một mức?"). Excluded when checking open-domain topic shifts.
+_GENERIC_FOLLOWUP_TOKENS = _QUESTION_NOISE | frozenset({
+    "điều", "kiện", "trường", "hợp", "thủ", "tục", "hồ", "sơ", "giấy", "tờ", "thời", "gian",
+    "hạn", "hết", "mức", "loại", "hạng", "bậc", "điểm", "xếp", "quy", "chế", "định", "quyết",
+    "cách", "yêu", "cầu", "tiêu", "chuẩn", "đối", "tượng", "phạm", "vi", "hình", "thức",
+    "xử", "lý", "giảm", "tăng", "mất", "nộp", "đóng", "lệ", "phí", "chi", "tiền",
+    "sinh", "viên", "nhà", "neu", "đại", "học", "môn", "lớp", "kỳ", "năm", "phần",
+    "cái", "việc", "chuyện", "liên", "hệ", "lạc", "email", "mail", "điện", "thoại", "hotline",
+    "tối", "đa", "thiểu", "áp", "dụng", "chấp", "nhận", "bắt", "buộc", "tuần", "đợt",
+    "kết", "quả", "thông", "tin", "bản", "văn", "tài", "liệu", "file", "cấp", "xét", "tính",
+    "trừ", "cộng", "đạt", "trở", "sau", "trước", "đầu", "cuối", "giữa",
+    "muộn", "trễ", "phạt", "duyệt", "chậm", "thiếu", "vượt", "hưởng",
+})
+_WH_COMPLETE_Q = re.compile(
+    r"\b(?:bao nhiêu|bao giờ|khi nào|lúc nào|đợt nào|ngày nào|năm nào|tháng nào|tuần nào|"
+    r"bao lâu|mấy\s+(?:giờ|tín chỉ|tuần|tháng|năm|lần|buổi|kỳ|học kỳ|điểm|môn|bậc|mức|loại|hạng|trăm|triệu)|"
+    r"ở đâu|nơi nào|phòng nào|cửa nào|cổng nào|ai\s+(?:phụ trách|giải quyết|ký|duyệt)|"
+    r"như thế nào|như nào|thế nào|là gì|loại gì|loại nào|điểm chữ gì|điểm chữ nào|"
+    r"hạng gì|hạng nào|mức nào|mức gì|bậc nào|bậc gì|khoảng nào|số mấy|số nào|"
+    r"gồm\s+(?:những\s+)?gì|có\s+những\s+gì|cần\s+(?:những\s+)?(?:gì|giấy tờ gì|hồ sơ gì|điều kiện gì|tài liệu gì)|"
+    r"yêu cầu gì|điều kiện gì|quy định gì|làm gì|làm sao|cách nào|tại sao|vì sao|"
+    r"căn cứ nào|chứng chỉ[^?]*nào|hành vi nào|trường hợp nào|"
+    r"what\s+(?:is|are|does|do)|when\s+(?:is|are|can|do|does)|where\s+(?:is|are|can|do)|"
+    r"how\s+(?:many|much|long|to|do|does|can))\b",
+    _I,
+)
 _COMPLETE_Q = re.compile(
-    r"\b(?:bao nhiêu|khi nào|ở đâu|như thế nào|thế nào|là gì|loại gì|loại nào|điểm chữ gì|"
-    r"hạng gì|hạng nào|gồm những gì|cần gì|làm gì|làm sao|"
-    r"có\s+(?:được|phải|qua\s+môn|đạt|bị)\b.*\bkhông|chứ\s*\??$)\b",
+    _WH_COMPLETE_Q.pattern
+    + r"|\b(?:có\s+(?:được|phải|cần|bị|thể|mất|qua\s+môn|đạt|tính|áp dụng|chấp nhận|giới hạn|bắt buộc|miễn|hỗ trợ|quy định)\b[^?]*\bkhông"
+    + r"|được\s+không|phải\s+không|đúng\s+không|có\s+không|can\s+i|do\s+i|is\s+it)\b"
+    + r"|\bchứ\s*\??\s*$",
+    _I,
+)
+# Elliptical yes/no follow-ups whose target noun was elided from Turn 1
+# (e.g. T1 "học bổng" -> T2 "bị cảnh báo có được xét không?", T1 "học phí" -> T2 "nộp muộn có bị phạt không?")
+_ELLIPTICAL_YN = re.compile(
+    r"\b(?:có\s+(?:được\s+(?:xét|duyệt|hưởng|tính|nhận|cấp)|bị\s+(?:trừ|hạ|cắt|mất|phạt|ảnh hưởng))\s+không)\b",
     _I,
 )
 _DEMONSTRATIVE_STRIP = re.compile(r"\b(?:đó|này|ấy|nêu trên|vừa nêu|vừa rồi|ở trên)\b", _I)
@@ -159,45 +271,122 @@ def _find_slot_in_group(text: str, group: str) -> str | None:
     return None
 
 
+def _has_omitted_program_qualifier(prev_q: str, cur_q: str) -> bool:
+    return bool(_PROGRAM_QUALIFIER.search(prev_q) and not _PROGRAM_QUALIFIER.search(cur_q))
+
+
+def _novel_topic_tokens(question: str, prev_question: str) -> list[str]:
+    """Return substantive tokens in `question` that are absent from `prev_question` and not generic/slot noise."""
+    body = _TRANSITION_PREFIX.sub(" ", question).strip()
+    slot = _find_slot(body) or _find_slot(question)
+    slot_toks = set(content_tokens(slot[1])) if slot else set()
+    prev_toks = set(content_tokens(prev_question))
+    novel: list[str] = []
+    for tok in content_tokens(body):
+        if (
+            tok in prev_toks
+            or tok in _GENERIC_FOLLOWUP_TOKENS
+            or tok in slot_toks
+            or tok.isdigit()
+        ):
+            continue
+        if tok not in novel:
+            novel.append(tok)
+    return novel
+
+
+def _topic_tokens(text: str) -> set[str]:
+    """Salient non-noise tokens used to measure cross-turn topic overlap."""
+    return {
+        tok
+        for tok in content_tokens(text)
+        if tok not in _QUESTION_NOISE and tok not in {"sinh", "viên", "trường", "neu", "đại"} and not tok.isdigit()
+    }
+
+
 def is_followup_question(question: str, turns: list[Turn]) -> bool:
     """Fast System-1 check (< 0.1 ms): True iff `question` relies on prior conversation context."""
     if not turns:
         return False
     q = question.strip()
-    if _ANAPHORA.search(q):
+    prev_q = turns[-1].resolved_question
+    prev_low = prev_q.lower()
+
+    # 1. Explicit anaphora / coreference or pure elaboration requests always depend on prior context
+    if _ANAPHORA.search(q) or _ELABORATION_PREFIX.search(q) or _ELABORATION_SUFFIX.search(q):
         return True
-    # Detect explicit topic shift even when introduced with casual "thế còn ..." / "còn ...":
-    # e.g. Turn 1 "điều kiện tốt nghiệp là gì" -> Turn 2 "thế còn học phí bao nhiêu" (new subject + complete question)
-    if _FOLLOWUP_PREFIX.search(q) or _FOLLOWUP_SUFFIX.search(q):
-        subj_matches = [m.group(0).lower() for m in _SUBJECT_ANCHOR.finditer(q)]
-        if subj_matches and _COMPLETE_Q.search(q) and not _SHORT_PRONOUN.search(q):
-            prev_low = turns[-1].resolved_question.lower()
-            slot = _find_slot(q)
-            same_slot_group = bool(slot and _find_slot_in_group(turns[-1].resolved_question, slot[0]))
-            if not same_slot_group and all(s not in prev_low for s in subj_matches):
-                return False
-        return True
-    toks = content_tokens(q)
-    if len(toks) <= 8 and _SHORT_PRONOUN.search(q):
-        return True
-    # Complete self-contained question with both an explicit subject and a question phrase
-    # (e.g. "bao nhiêu điểm thì được học bổng", "4.3 có qua môn không", "3.8 là tốt nghiệp loại gì")
-    if _SUBJECT_ANCHOR.search(q) and _COMPLETE_Q.search(q):
+
+    has_pronoun = bool(_SHORT_PRONOUN.search(q))
+    has_complete_q = bool(_COMPLETE_Q.search(q))
+    has_elliptical_yn = bool(_ELLIPTICAL_YN.search(q))
+    subj_matches = [m.group(0).lower() for m in _SUBJECT_ANCHOR.finditer(q)]
+    slot = _find_slot(q)
+    same_slot_group = bool(slot and _find_slot_in_group(prev_q, slot[0]))
+
+    def _is_self_contained_topic_shift() -> bool:
+        if has_pronoun or has_elliptical_yn:
+            return False
+        has_new_subject = bool(subj_matches) and any(s not in prev_low for s in subj_matches)
+        if has_new_subject:
+            # New domain subject + complete question predicate (e.g. "thế còn bao giờ mới được làm khóa luận")
+            if has_complete_q:
+                return True
+            # Elliptical "thế còn <new_subject> thì sao?" is also a topic shift unless both turns
+            # share a slot paradigm (e.g. "tiếng Anh" -> "tin học", "khóa luận" -> "chuyên đề thực tập")
+            # or it is a conditional "what if" follow-up ("thế còn nếu bị kỷ luật thì sao?").
+            if not same_slot_group and not _CONDITIONAL_FOLLOWUP.search(q):
+                return True
+            return False
+        # Same subject restated with a complete question (e.g. T1 "học phí trường bao nhiêu vậy" ->
+        # T2 "thế còn đóng học phí ở đâu?") needs no query stitching unless a program qualifier was omitted.
+        if subj_matches and has_complete_q and not same_slot_group and not _has_omitted_program_qualifier(prev_q, q):
+            return True
+        # Open-domain fallback for topics outside _SUBJECT_ANCHOR (e.g. "thế còn thư viện mở cửa mấy giờ?")
+        if (
+            not subj_matches
+            and not same_slot_group
+            and _WH_COMPLETE_Q.search(q)
+            and not _CONTRAST_SUFFIX.search(q)
+            and len(_novel_topic_tokens(q, prev_q)) >= 2
+        ):
+            return True
         return False
+
+    # 2. Conversational transition prefix ("thế còn ...", "còn ...", "vậy thì ...") or contrast suffix ("... thì sao?")
+    if _TRANSITION_PREFIX.search(q) or _CONTRAST_SUFFIX.search(q):
+        if _is_self_contained_topic_shift():
+            return False
+        return True
+
+    # 3. No transition prefix/suffix: short questions with pronouns rely on prior turn
+    toks = content_tokens(q)
+    if len(toks) <= 8 and has_pronoun:
+        return True
+
+    # 4. Complete self-contained question (explicit subject or open-domain novel WH-topic)
+    if has_complete_q and not has_elliptical_yn:
+        if subj_matches:
+            return False
+        if not same_slot_group and _WH_COMPLETE_Q.search(q) and len(_novel_topic_tokens(q, prev_q)) >= 2:
+            return False
+
+    # 5. Very short elliptical fragments ("Loại Giỏi?", "Mất bao lâu?", "Ở đâu?")
     if len(toks) <= 3:
         return True
-    if len(toks) <= 8 and not _SUBJECT_ANCHOR.search(q):
+
+    # 6. Short/medium question with NO explicit subject anchor (e.g. "Trường hợp nào thì bị giảm đi một mức?",
+    #    "Nộp hồ sơ ở đâu?", "Cần những giấy tờ gì?", "Bị cảnh báo có được xét không?")
+    if len(toks) <= 8 and not subj_matches:
         return True
-    # Short contrasting slot question without a full question structure, e.g. "Sinh viên năm thứ hai?" or "Xếp loại Giỏi?"
-    if len(toks) <= 4 and not _COMPLETE_Q.search(q):
-        slot = _find_slot(q)
-        if slot and _find_slot_in_group(turns[-1].resolved_question, slot[0]):
-            return True
+
+    # 7. Short contrasting slot question without a full question structure, e.g. "Sinh viên năm thứ hai?"
+    if len(toks) <= 4 and not has_complete_q and same_slot_group:
+        return True
     return False
 
 
 def _extract_anchor_terms(last: Turn, current_q: str, *, include_answer_entities: bool = False) -> list[str]:
-    """Extract 3-5 salient subject/entity terms from the previous turn not already in `current_q`."""
+    """Extract clean salient subject/entity anchors from the previous turn not already in `current_q`."""
     cur_lower = current_q.lower()
     cur_toks = set(content_tokens(current_q))
     anchors: list[str] = []
@@ -213,10 +402,33 @@ def _extract_anchor_terms(last: Turn, current_q: str, *, include_answer_entities
     # Check if current_q introduces a slot that conflicts with last.resolved_question
     cur_slot = _find_slot(current_q)
     conflict_toks: set[str] = set()
+    conflict_vals: set[str] = set()
     if cur_slot:
         old_val = _find_slot_in_group(last.resolved_question, cur_slot[0])
         if old_val and old_val.lower() != cur_slot[1].lower():
             conflict_toks = set(content_tokens(old_val))
+            conflict_vals.add(old_val.lower())
+
+    # Prefer clean domain subject phrases from last.resolved_question so conversational fillers
+    # ("vậy", "nhỉ", "làm", "mới", "trường") never pollute the rewritten query.
+    subj_anchors: list[str] = []
+    seen_subj_toks: set[str] = set(cur_toks) | conflict_toks
+    for m in _SUBJECT_ANCHOR.finditer(last.resolved_question):
+        phrase = m.group(0).strip()
+        p_low = phrase.lower()
+        if p_low in cur_lower or p_low in conflict_vals:
+            continue
+        p_toks = set(content_tokens(phrase))
+        if not p_toks or p_toks <= seen_subj_toks:
+            continue
+        subj_anchors.append(phrase)
+        seen_subj_toks |= p_toks
+        if len(subj_anchors) >= 2:
+            break
+
+    if subj_anchors:
+        anchors.append(" ".join(subj_anchors))
+        return anchors
 
     subject_words: list[str] = []
     for tok in content_tokens(last.resolved_question):
@@ -293,11 +505,16 @@ class ConversationMemory:
                 )
 
         if not is_followup_question(q, self.turns):
-            # Check if there is strong topic overlap to decide whether to pass compact context to LLM
-            cur_toks = set(content_tokens(q))
-            last_toks = set(content_tokens(last.resolved_question))
-            overlap = len(cur_toks & last_toks) / max(len(cur_toks), 1)
-            ctx = self._format_context(limit=1) if overlap >= 0.4 else ""
+            # Pass compact LLM context only when both turns genuinely share the same domain topic
+            # (avoids false overlap from shared syllables like "học" in "học phí" vs "học bổng" or "làm mới").
+            cur_subjs = {m.group(0).lower() for m in _SUBJECT_ANCHOR.finditer(q)}
+            last_subjs = {m.group(0).lower() for m in _SUBJECT_ANCHOR.finditer(last.resolved_question)}
+            cur_toks = _topic_tokens(q)
+            last_toks = _topic_tokens(last.resolved_question)
+            common_toks = cur_toks & last_toks
+            overlap = len(common_toks) / max(len(cur_toks), 1) if cur_toks else 0.0
+            same_topic = bool(cur_subjs & last_subjs) or (len(common_toks) >= 2 and overlap >= 0.5)
+            ctx = self._format_context(limit=1) if same_topic else ""
             cohort_tag = f", khóa K{active_cohort}" if active_cohort else ""
             return MemoryResolution(
                 original=q, resolved=q, is_followup=False, context_summary=ctx, cohort=active_cohort,
@@ -311,7 +528,7 @@ class ConversationMemory:
             old_val = _find_slot_in_group(last.resolved_question, group)
             if old_val and old_val.lower() != new_val.lower():
                 rem = re.sub(_slot_pattern(new_val), " ", cleaned, flags=_I)
-                extra_toks = [t for t in content_tokens(rem) if t not in _SLOT_PREFIX_WORDS]
+                extra_toks = [t for t in content_tokens(rem) if t not in _SLOT_PREFIX_WORDS and t not in _QUESTION_NOISE]
                 if len(extra_toks) <= 2:
                     resolved = re.sub(
                         _slot_pattern(old_val), new_val, last.resolved_question, count=1, flags=_I
