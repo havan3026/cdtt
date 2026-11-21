@@ -77,6 +77,8 @@ def test_s1_fetch_doc_vietnamese():
         ("Lấy file quy định liêm chính học thuật", "1786"),
         ("Cho tôi tải văn bản đánh giá rèn luyện 2018", "ren_luyen_sv_neu_2018"),
         ("Mở giúp tôi thông tư 18", "thong_tu_18"),
+        ("Cho tôi tài liệu nghỉ học tạm thời", "6.nghỉ học tạm thời"),
+        ("Xin tài liệu nghỉ học tạm thời", "6.nghỉ học tạm thời"),
     ]
     for q, expected_doc in cases:
         a = orch.handle(q)
@@ -84,6 +86,14 @@ def test_s1_fetch_doc_vietnamese():
         assert a.intent == "fetch_doc"
         assert expected_doc in a.text.lower(), f"Expected {expected_doc!r} in {a.text!r}"
         assert a.attachment is not None
+
+    # Bare "cho tôi ..." without a file noun must NOT falsely route to fetch_doc
+    for non_fetch in (
+        "Cho tôi hỏi quy chế đào tạo về điều kiện tốt nghiệp như thế nào?",
+        "Cho tôi liên hệ của cô Lê Ngân Giang",
+    ):
+        d = orch.engine.route(non_fetch)
+        assert d.label != "fetch_doc", f"False positive fetch_doc for {non_fetch!r}: {d}"
 
     # Year "2021" must NOT falsely match Thông tư 18/2025 or unrelated year docs
     a_2021 = orch.handle("Tải quy chế đào tạo 2021")

@@ -23,6 +23,8 @@ ROUTE_PATTERNS: dict[str, list[tuple[re.Pattern[str], float]]] = {
                     r"xem\s+bản\s+gốc)\b[^?]*\b(file|tệp|tài liệu|văn bản|bản gốc|quy chế|quyết định|"
                     r"quy định|công văn|thông tư|chỉ thị|kế hoạch|quy trình|hướng dẫn|đề án|"
                     r"bảng điểm|chứng chỉ|pdf|docx)\b", _I), 3.5),
+        (re.compile(r"\b(?:cho\s+(?:tôi|mình|em)|xin)\s+(?:cái\s+|các\s+|bộ\s+)?"
+                    r"(?:file|tệp|tài liệu|văn bản|bản gốc|bản\s+pdf|bản\s+word|pdf|docx|doc)\b", _I), 3.5),
     ],
     "fact_lookup": [
         (re.compile(r"\b(bao nhiêu|khi nào|bao giờ|lúc nào|mấy|ngày nào|năm nào|số mấy|bao lâu|ở mức nào|bậc nào|"

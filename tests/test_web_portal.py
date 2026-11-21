@@ -18,7 +18,11 @@ def test_student_portal_and_admin_rbac():
     client = TestClient(app)
 
     # 1. Public pages & Student Guide
-    assert client.get("/").status_code == 200
+    idx = client.get("/")
+    assert idx.status_code == 200
+    assert "no-cache" in idx.headers.get("cache-control", "")
+    assert "/static/styles.css?v=" in idx.text
+    assert "/static/app.js?v=" in idx.text
     assert client.get("/static/styles.css").status_code == 200
     assert client.get("/static/app.js").status_code == 200
 
@@ -48,6 +52,10 @@ def test_student_portal_and_admin_rbac():
     assert "ren_luyen" in (r_dl["download_name"] or "").lower()
     r_dl2 = client.post("/api/chat", json={"question": "đưa tôi để tôi mở", "session_id": sess}).json()
     assert r_dl2["path"] == "S1" and r_dl2["intent"] == "fetch_doc" and r_dl2["download_url"]
+    r_dl3 = client.post("/api/chat", json={"question": "cho tôi tài liệu nghỉ học tạm thời", "session_id": sess}).json()
+    assert r_dl3["path"] == "S1" and r_dl3["intent"] == "fetch_doc"
+    assert r_dl3["download_url"] and client.get(r_dl3["download_url"]).status_code == 200
+    assert "6.nghỉ học tạm thời" in (r_dl3["download_name"] or "").lower()
 
     r2 = client.post("/api/chat", json={"question": "bao nhiêu điểm rèn luyện thì được giỏi", "session_id": sess}).json()
     assert r2["path"] == "S1"

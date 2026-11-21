@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
+import hashlib
 import hmac
 import io
 import json
@@ -259,12 +260,24 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
         return token  # type: ignore[return-value]
 
     # ---- Entry HTML ----------------------------------------------------------------------------
+    def _asset_ver(filename: str) -> str:
+        fp = STATIC_DIR / filename
+        if not fp.exists():
+            return "0"
+        return hashlib.sha256(fp.read_bytes()).hexdigest()[:10]
+
     @api.get("/", response_class=HTMLResponse)
     def serve_index() -> HTMLResponse:
         index_file = STATIC_DIR / "index.html"
         if not index_file.exists():
             return HTMLResponse("<h1>Học vụ NEU Portal: missing static/index.html</h1>", status_code=500)
-        return HTMLResponse(index_file.read_text(encoding="utf-8"))
+        html = index_file.read_text(encoding="utf-8")
+        html = html.replace('href="/static/styles.css"', f'href="/static/styles.css?v={_asset_ver("styles.css")}"')
+        html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={_asset_ver("app.js")}"')
+        return HTMLResponse(
+            html,
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
 
     # ---- Public / Student Endpoints ------------------------------------------------------------
     @api.get("/api/public/info")
@@ -487,7 +500,8 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
                 )
             p = Path(doc["path"])
             if not p.exists():
-                candidate = DEMO_DOCS_DIR / "library" / p.name
+                fname_fallback = str(doc["path"]).replace("\\", "/").rsplit("/", 1)[-1]
+                candidate = DEMO_DOCS_DIR / "library" / fname_fallback
                 if candidate.exists():
                     p = candidate
             if not p.exists():
