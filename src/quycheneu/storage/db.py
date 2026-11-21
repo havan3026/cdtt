@@ -100,6 +100,7 @@ STOPWORDS = frozenset({
     "describe",
     "là", "của", "và", "có", "các", "những", "một", "cho", "được", "trong", "khi",
     "nào", "gì", "thế", "bao", "nhiêu", "không", "tôi", "bạn", "thì",
+    "em", "mình", "tớ", "muốn", "biết", "vậy", "nhỉ", "nhé", "ơi", "ạ",
 })
 
 
@@ -322,6 +323,10 @@ class Database:
         synonym_rules: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             (("xếp loại tốt nghiệp", "bằng giỏi", "bằng xuất sắc", "bằng khá", "bằng trung bình", "loại bằng"),
              ('"hạng tốt nghiệp"', '"xếp loại tốt nghiệp"', '"điểm trung bình"', '"xuất sắc"')),
+            (("điều kiện tốt nghiệp", "điều kiện xét tốt nghiệp", "điều kiện công nhận tốt nghiệp",
+              "điều kiện để tốt nghiệp", "điều kiện ra trường", "cần gì để tốt nghiệp", "làm gì để tốt nghiệp"),
+             ('"được xét và công nhận tốt nghiệp"', '"đủ các điều kiện sau"', '"tích lũy đủ học phần"',
+              '"chuẩn đầu ra ngoại ngữ"', '"giáo dục quốc phòng"')),
             (("giảm đi một mức", "giảm một mức", "hạ bằng", "tụt bằng", "hạ bậc", "hạ hạng"),
              ('"giảm đi một mức"', '"xếp loại tốt nghiệp"', '"học lại"', '"vượt quá 5%"', '"cảnh cáo"')),
             (("rèn luyện", "đrl"),
@@ -492,6 +497,8 @@ class Database:
                         picked_ids.add(r["id"])
                         break
 
+        noted_docs: set[int] = set()
+
         def _format_chunk_text(r: sqlite3.Row) -> str:
             from quycheneu.versioning import extract_version_metadata
 
@@ -505,7 +512,10 @@ class Database:
                 else:
                     ks = ", ".join(f"K{c}" for c in range(c_from, 69))
                     cohort_info = f"Áp dụng từ khóa K{c_from} trở đi ({ks})"
-                note_line = f"\n{vm.note}" if (vm.note and (target_cohort is not None or len(cohorts) > 1)) else ""
+                include_note = bool(vm.note and (target_cohort is not None or len(cohorts) > 1) and r["doc_id"] not in noted_docs)
+                if include_note:
+                    noted_docs.add(r["doc_id"])
+                note_line = f"\n{vm.note}" if include_note else ""
                 return f"[Văn bản: {doc_num} | {cohort_info}]{note_line}\n{r['text']}"
             return r["text"]
 

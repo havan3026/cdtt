@@ -344,7 +344,12 @@ class System2Agent:
                 text = self.reasoner.answer(s["question"], s["chunks"], history=history)
             else:
                 text = self.reasoner.answer(s["question"], s["chunks"])
-            span["detail"] = f"{len(s['chunks'])} sources" + (" (+memory)" if history else "")
+            fallback = getattr(self.reasoner, "last_fallback", "")
+            span["detail"] = (
+                f"{len(s['chunks'])} sources"
+                + (" (+memory)" if history else "")
+                + (f" [fallback offline: {fallback}]" if fallback else "")
+            )
         return {"text": text}
 
     def plain_rag(self, question: str, tracer: Tracer, *, history: str = "",

@@ -43,6 +43,7 @@ class GeminiReasoner:
         self.timeout = timeout
         self.calls = 0
         self.tokens = 0
+        self.last_fallback = ""
 
     def _chat(self, system: str, user: str, *, json_mode: bool = False) -> str:
         if not self.api_key:
@@ -114,6 +115,7 @@ class GeminiReasoner:
         return queries[:3] or [question]
 
     def answer(self, question: str, chunks: list[Chunk], *, history: str = "") -> str:
+        self.last_fallback = ""
         if not chunks:
             from quycheneu.guardrails import IDK
 
@@ -129,7 +131,8 @@ class GeminiReasoner:
             return self._chat(ANSWER_SYSTEM, user)
         except LLMUnavailableError as exc:
             msg = str(exc)
-            if any(code in msg for code in ("HTTP 404", "HTTP 503", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 504")):
+            if any(code in msg for code in ("HTTP 404", "HTTP 413", "HTTP 503", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 504")):
+                self.last_fallback = msg[:160]
                 return ExtractiveReasoner().answer(question, chunks, history=history)
             raise
 
@@ -145,15 +148,24 @@ class GroqReasoner:
         self.timeout = timeout
         self.calls = 0
         self.tokens = 0
+        self.last_fallback = ""
 
-    def _chat(self, system: str, user: str, *, json_mode: bool = False) -> str:
+    def _chat(self, system: str, user: str, *, json_mode: bool = False,
+              models_override: list[str] | None = None) -> str:
         if not self.api_key:
             raise LLMUnavailableError(
                 "Chưa cấu hình khóa API cho Groq Cloud (QUYCHENEU_API_KEY hoặc GROQ_API_KEY)."
             )
-        candidates_to_try = [self.model] + [m for m in GROQ_FALLBACK_MODELS if m != self.model]
+        candidates_to_try = (
+            models_override
+            if models_override is not None
+            else [self.model] + [m for m in GROQ_FALLBACK_MODELS if m != self.model]
+        )
         last_exc: Exception | None = None
         for attempt_idx, target_model in enumerate(candidates_to_try):
+            # Reasoning models need extra budget for internal thinking; fast Llama models stay lean to protect Groq TPM.
+            is_reasoning = any(k in target_model for k in ("gpt-oss", "qwen3", "deepseek-r1"))
+            max_toks = 512 if json_mode else (1400 if is_reasoning else 700)
             payload: dict = {
                 "model": target_model,
                 "messages": [
@@ -161,7 +173,7 @@ class GroqReasoner:
                     {"role": "user", "content": user},
                 ],
                 "temperature": 0.0,
-                "max_tokens": 512 if json_mode else 1500,
+                "max_tokens": max_toks,
             }
             if json_mode:
                 payload["response_format"] = {"type": "json_object"}
@@ -193,9 +205,14 @@ class GroqReasoner:
                 last_exc = LLMUnavailableError(
                     f"Groq Cloud API báo lỗi HTTP {exc.code} ({target_model}): {detail or exc.reason}"
                 )
-                # On unavailable model (404) or temporary rate-limit/overload (429/5xx), try next free Groq model
-                if exc.code in (404, 429, 500, 502, 503, 504) and attempt_idx + 1 < len(candidates_to_try):
-                    time.sleep(0.5 * (attempt_idx + 1))
+                # On unavailable model (404), payload/TPM too large (413), or rate-limit/overload (429/5xx), try next free Groq model
+                if exc.code in (404, 413, 429, 500, 502, 503, 504) and attempt_idx + 1 < len(candidates_to_try):
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                    try:
+                        wait_s = min(1.5, max(0.3, float(retry_after))) if retry_after else 0.5 * (attempt_idx + 1)
+                    except ValueError:
+                        wait_s = 0.5 * (attempt_idx + 1)
+                    time.sleep(wait_s)
                     continue
                 raise last_exc from exc
             except (urllib.error.URLError, TimeoutError, KeyError, ValueError) as exc:
@@ -216,6 +233,7 @@ class GroqReasoner:
         return queries[:3] or [question]
 
     def answer(self, question: str, chunks: list[Chunk], *, history: str = "") -> str:
+        self.last_fallback = ""
         if not chunks:
             from quycheneu.guardrails import IDK
 
@@ -231,6 +249,23 @@ class GroqReasoner:
             return self._chat(ANSWER_SYSTEM, user)
         except LLMUnavailableError as exc:
             msg = str(exc)
-            if any(code in msg for code in ("HTTP 404", "HTTP 503", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 504")):
+            # If prompt exceeded Groq Free Tier TPM (413/429), retry once with a compact 3-source prompt
+            # on the high-TPD Llama fallback before dropping to offline ExtractiveReasoner.
+            if ("HTTP 413" in msg or "HTTP 429" in msg) and len(user) > 2200:
+                compact_chunks = [
+                    Chunk(id=c.id, doc_id=c.doc_id, doc_title=c.doc_title, page=c.page,
+                          text=c.text[:750], course=c.course, kind=c.kind, score=c.score, label=c.label)
+                    for c in chunks[:3]
+                ]
+                compact_user = f"Sources:\n{format_sources(compact_chunks)}\n\nQuestion: {question}"
+                try:
+                    return self._chat(
+                        ANSWER_SYSTEM, compact_user,
+                        models_override=["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+                    )
+                except LLMUnavailableError as exc2:
+                    msg = str(exc2)
+            if any(code in msg for code in ("HTTP 404", "HTTP 413", "HTTP 503", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 504")):
+                self.last_fallback = msg[:160]
                 return ExtractiveReasoner().answer(question, chunks, history=history)
             raise
