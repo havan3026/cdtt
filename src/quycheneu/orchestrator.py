@@ -13,7 +13,9 @@ import hashlib
 import json
 import re
 import shutil
+import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -23,12 +25,12 @@ from quycheneu.config import Settings
 from quycheneu.decision import DecisionEngine, match_fact
 from quycheneu.decision.grounding import Grounder
 from quycheneu.decision.text import norm_set, normalize_student_query, overlap_f1
-from quycheneu.guardrails import IDK, GroundingResult, check_input, check_pii, ground_answer
+from quycheneu.guardrails import IDK, GroundingResult, check_input, check_pii, ground_answer, is_abstention_text
 from quycheneu.guardrails.pii import redact
 from quycheneu.llm.base import Reasoner
 from quycheneu.memory import ConversationMemory
 from quycheneu.observability import Tracer
-from quycheneu.storage import Database
+from quycheneu.storage import Database, strip_accents
 from quycheneu.types import Answer
 from quycheneu.vault import Vault, VaultLockedError
 
@@ -41,28 +43,45 @@ class Orchestrator:
                  reasoner: Reasoner):
         self.settings, self.db, self.vault, self.engine, self.reasoner = settings, db, vault, engine, reasoner
         thr = settings.grounding_threshold
-        self.grounder = Grounder(rule=settings.grounding, thresholds={settings.grounding: thr} if thr else {})
+        self.grounder = Grounder(
+            rule=settings.grounding,
+            thresholds={settings.grounding: thr} if thr else {},
+            nli_model=settings.nli_model,
+            embed_model=settings.embed_model,
+        )
         self._agents: dict[tuple, System2Agent] = {}
         self._sessions: dict[str, ConversationMemory] = {}
+        self._session_locks: dict[str, threading.RLock] = {}
+        self._state_lock = threading.RLock()
+
+    def _session_lock(self, session_id: str) -> threading.RLock:
+        with self._state_lock:
+            lk = self._session_locks.get(session_id)
+            if lk is None:
+                lk = threading.RLock()
+                self._session_locks[session_id] = lk
+            return lk
 
     def get_memory(self, session_id: str = "default") -> ConversationMemory:
         """Return the persistent ConversationMemory for `session_id`."""
-        if session_id not in self._sessions:
-            self._sessions[session_id] = ConversationMemory(
-                max_turns=self.settings.memory_turns, session_id=session_id, db=self.db
-            )
-        return self._sessions[session_id]
+        with self._state_lock:
+            if session_id not in self._sessions:
+                self._sessions[session_id] = ConversationMemory(
+                    max_turns=self.settings.memory_turns, session_id=session_id, db=self.db
+                )
+            return self._sessions[session_id]
 
     def clear_memory(self, session_id: str | None = None) -> None:
         """Clear conversation history for one session, or all sessions when `session_id` is None."""
-        if session_id:
-            if session_id in self._sessions:
-                self._sessions[session_id].clear()
+        with self._state_lock:
+            if session_id:
+                if session_id in self._sessions:
+                    self._sessions[session_id].clear()
+                else:
+                    self.db.clear_memory_turns(session_id)
             else:
-                self.db.clear_memory_turns(session_id)
-        else:
-            self._sessions.clear()
-            self.db.clear_memory_turns(None)
+                self._sessions.clear()
+                self.db.clear_memory_turns(None)
 
     @staticmethod
     def _session_export_dir(session_id: str) -> str:
@@ -70,43 +89,49 @@ class Orchestrator:
 
     def end_session(self, session_id: str) -> int:
         """End a user session: clear memory, deactivate personal docs, and purge exported decrypted files."""
-        self.clear_memory(session_id)
-        self._sessions.pop(session_id, None)
-        deactivated = self.db.deactivate_session_documents(session_id, vault=self.vault)
-        export_dir = self.settings.data_dir / "exports" / self._session_export_dir(session_id)
-        if export_dir.exists():
-            shutil.rmtree(export_dir, ignore_errors=True)
-        if deactivated:
-            from quycheneu.graph import KnowledgeGraph
+        with self._session_lock(session_id):
+            self.clear_memory(session_id)
+            with self._state_lock:
+                self._sessions.pop(session_id, None)
+            deactivated = self.db.deactivate_session_documents(session_id, vault=self.vault)
+            export_dir = self.settings.data_dir / "exports" / self._session_export_dir(session_id)
+            if export_dir.exists():
+                shutil.rmtree(export_dir, ignore_errors=True)
+            if deactivated:
+                from quycheneu.graph import KnowledgeGraph
 
-            KnowledgeGraph(self.db).rebuild()
-        return deactivated
+                KnowledgeGraph(self.db).rebuild()
+            return deactivated
 
     def handle(self, question: str, *, mode: Mode = "ours", guardrails: bool = True,
                tau: float | None = None, memory: ConversationMemory | None = None,
-               session_id: str | None = None) -> Answer:
+               session_id: str | None = None,
+               on_event: Callable[[str, str, str], None] | None = None,
+               on_token: Callable[[str], None] | None = None) -> Answer:
         """mode='ours' is S1+S2; 'agent' always uses S2; 'plain' is the plain-RAG baseline.
 
         `tau` overrides the System-1 confidence threshold (settings.tau_fast) for experiments.
         `memory` or `session_id` enables multi-turn conversation memory (<0.5 ms System-1 resolution)
         and session-isolated personal document access.
+        `on_event` and `on_token` power real-time SSE progress + token streaming without holding global locks.
         """
         if memory is None and session_id is not None:
             memory = self.get_memory(session_id)
         eff_session = session_id or (memory.session_id if memory is not None else None)
-        tracer = Tracer()
+        tracer = Tracer(on_event=on_event)
         tau = self.settings.tau_fast if tau is None else tau
         start, calls_before = time.perf_counter(), self.reasoner.calls
         tokens_before = getattr(self.reasoner, "tokens", 0)
         with tracer.request(mode=mode, guardrails=guardrails, tau=tau) as root:
             answer = self._handle(question, mode, guardrails, tracer, tau,
-                                  memory=memory, session_id=eff_session)
+                                  memory=memory, session_id=eff_session,
+                                  on_token=on_token)
             root.update(path=answer.path, intent=answer.intent, confidence=round(answer.confidence, 4))
         answer.trace = tracer.steps
         answer.trace_id = tracer.trace_id
         answer.latency_ms = (time.perf_counter() - start) * 1000
-        answer.llm_calls = self.reasoner.calls - calls_before
-        answer.llm_tokens = getattr(self.reasoner, "tokens", 0) - tokens_before
+        answer.llm_calls = max(0, self.reasoner.calls - calls_before)
+        answer.llm_tokens = max(0, getattr(self.reasoner, "tokens", 0) - tokens_before)
         self._store_trace(question, answer)
         self.db.audit("ask", f"trace={answer.trace_id[:12]} path={answer.path} intent={answer.intent} "
                              f"q={redact(question)[:80]!r}")
@@ -114,19 +139,27 @@ class Orchestrator:
 
     def _store_trace(self, question: str, answer: Answer) -> None:
         steps = [{"name": s.name, "detail": redact(s.detail), "ms": round(s.ms, 2)} for s in answer.trace]
+        g_verdict = next((v for v in answer.guard_verdicts if v.guard == "grounding"), None)
+        g_score = round(float(g_verdict.score), 3) if g_verdict is not None else None
+        is_idk = 1 if (answer.text.strip() == IDK or is_abstention_text(answer.text)) else 0
+        g2_trimmed = 1 if (g_verdict is not None and (not g_verdict.passed or "trimmed" in (g_verdict.detail or "").lower() or float(g_verdict.score) < 0.7)) else 0
         self.db.add_trace({
             "trace_id": answer.trace_id, "ts": time.time(), "question": redact(question), "path": answer.path,
             "intent": answer.intent, "confidence": answer.confidence, "latency_ms": answer.latency_ms,
-            "llm_calls": answer.llm_calls, "llm_tokens": answer.llm_tokens, "steps": json.dumps(steps)})
+            "llm_calls": answer.llm_calls, "llm_tokens": answer.llm_tokens, "steps": json.dumps(steps),
+            "answer": redact(answer.text)[:1200], "grounding_score": g_score,
+            "is_idk": is_idk, "g2_trimmed": g2_trimmed,
+        })
 
     def _agent(self, guardrails: bool) -> System2Agent:
         """One compiled LangGraph agent per configuration, reused across requests."""
         key = (guardrails, self.settings.agent_tools, self.settings.top_k, self.settings.max_agent_steps)
-        if key not in self._agents:
-            self._agents[key] = System2Agent(self.db, self.reasoner, self.engine, top_k=self.settings.top_k,
-                                             max_steps=self.settings.max_agent_steps, guard_chunks=guardrails,
-                                             use_tools=self.settings.agent_tools)
-        return self._agents[key]
+        with self._state_lock:
+            if key not in self._agents:
+                self._agents[key] = System2Agent(self.db, self.reasoner, self.engine, top_k=self.settings.top_k,
+                                                 max_steps=self.settings.max_agent_steps, guard_chunks=guardrails,
+                                                 use_tools=self.settings.agent_tools)
+            return self._agents[key]
 
     def _ground(self, text: str, chunks) -> GroundingResult:
         return ground_answer(text, chunks, self.grounder, policy=self.settings.grounding_policy,
@@ -145,7 +178,8 @@ class Orchestrator:
 
     def _handle(self, question: str, mode: Mode, guardrails: bool, tracer: Tracer, tau: float,
                 memory: ConversationMemory | None = None,
-                session_id: str | None = None) -> Answer:
+                session_id: str | None = None,
+                on_token: Callable[[str], None] | None = None) -> Answer:
         agent = self._agent(guardrails)
         clean_q = normalize_student_query(question)
         if mode == "plain":
@@ -178,14 +212,21 @@ class Orchestrator:
             with tracer.span("s1.normalize") as s:
                 s["detail"] = f"{question!r} → {clean_q!r}"
 
+        if mode == "ours":
+            chitchat = self._check_conversational_reply(question, clean_q, tracer)
+            if chitchat is not None:
+                chitchat.guard_verdicts = verdicts + chitchat.guard_verdicts
+                return chitchat
+
         mem_res = None
         effective_q = clean_q
         history_ctx = ""
         active_cohort = None
         if memory is not None:
-            with tracer.span("s1.memory") as s:
-                mem_res = memory.resolve(clean_q)
-                s["detail"] = mem_res.detail
+            with self._session_lock(session_id or "default"):
+                with tracer.span("s1.memory") as s:
+                    mem_res = memory.resolve(clean_q)
+                    s["detail"] = mem_res.detail
             effective_q = mem_res.resolved
             history_ctx = mem_res.context_summary
             active_cohort = mem_res.cohort
@@ -209,7 +250,9 @@ class Orchestrator:
 
         if mode == "ours":
             is_grade_table = False
-            calc = self._classify_numeric_score(effective_q, active_cohort, tracer)
+            calc = self._check_academic_calculator(effective_q, active_cohort, tracer)
+            if calc is None:
+                calc = self._classify_numeric_score(effective_q, active_cohort, tracer)
             if calc is None:
                 calc = self._lookup_letter_grade(effective_q, active_cohort, tracer)
                 is_grade_table = calc is not None
@@ -226,7 +269,8 @@ class Orchestrator:
                         effective_q, active_cohort, memory, calc.text, citations=calc.citations
                     )
                 if memory is not None:
-                    memory.record(question, effective_q, calc)
+                    with self._session_lock(session_id or "default"):
+                        memory.record(question, effective_q, calc)
                 return calc
 
         if mode == "ours" and route.probability >= tau:
@@ -245,14 +289,18 @@ class Orchestrator:
                         effective_q, active_cohort, memory, fast.text, citations=fast.citations
                     )
                 if memory is not None:
-                    memory.record(question, effective_q, fast)
+                    with self._session_lock(session_id or "default"):
+                        memory.record(question, effective_q, fast)
                 return fast
 
         with tracer.span("escalate") as s:
             s["detail"] = f"to System 2 (intent={intent_label}, p={route.probability:.2f}, " \
                           f"tau={tau})"
+        contact_chunk = self._official_contact_chunk(effective_q)
+        extra_chunks = [contact_chunk] if contact_chunk is not None else None
         draft = agent.run(effective_q, tracer, intent=intent_label, history=history_ctx,
-                          session_id=session_id, cohort=active_cohort)
+                          session_id=session_id, cohort=active_cohort,
+                          on_token=on_token, extra_chunks=extra_chunks)
         verdicts += draft.verdicts
         text, citations = draft.text, draft.citations
 
@@ -261,15 +309,20 @@ class Orchestrator:
                 g = self._ground(text, draft.chunks)
                 s["detail"] = f"{g.verdict.detail} (score={g.verdict.score:.2f})"
             if not g.verdict.passed:
+                top_n = 3 if getattr(self.reasoner, "name", "") == "ollama" else 4
+                prev_top_ids = tuple(c.id for c in draft.chunks if c.id > -100)[:top_n]
                 with tracer.span("s2.retry") as s:
                     s["detail"] = "nothing grounded: searching wider and answering again"
                 draft = agent.run(effective_q, tracer, intent=intent_label, widen=True,
-                                  history=history_ctx, session_id=session_id, cohort=active_cohort)
+                                  history=history_ctx, session_id=session_id, cohort=active_cohort,
+                                  on_token=None, skip_if_top_ids=prev_top_ids or None,
+                                  extra_chunks=extra_chunks)
                 with tracer.span("s1.guard.grounding") as s:
                     g = self._ground(draft.text, draft.chunks)
                     s["detail"] = f"{g.verdict.detail} (score={g.verdict.score:.2f})"
             if g.verdict.passed:
-                text, citations = g.text, cited_refs(g.text, draft.chunks)
+                text = g.text
+                citations = [] if text.strip() == IDK else cited_refs(text, draft.chunks)
             else:
                 text, citations = IDK, []
             verdicts.append(g.verdict)
@@ -284,7 +337,8 @@ class Orchestrator:
                      confidence=route.probability, guard_verdicts=verdicts,
                      resolved_question=resolved_tag, version_note=version_note)
         if memory is not None:
-            memory.record(question, effective_q, ans)
+            with self._session_lock(session_id or "default"):
+                memory.record(question, effective_q, ans)
         return ans
 
     def _build_version_note(self, effective_q: str, active_cohort: int | None,
@@ -308,6 +362,370 @@ class Orchestrator:
         )
 
     # ---- System 1 fast path ----------------------------------------------------------------
+    def _check_conversational_reply(
+        self,
+        raw_question: str,
+        clean_question: str,
+        tracer: Tracer,
+    ) -> Answer | None:
+        """Fast System-1 handler for greetings, thanks/acknowledgments, and bare confusion reactions.
+
+        Prevents 'oke cảm ơn', 'xin chào', or 'hả gì vậy bạn' from hitting BM25/LLM (hallucinating
+        unrelated regulations) or polluting ConversationMemory with filler tokens like '(oke)'.
+        """
+        q_asc = strip_accents(raw_question).lower().strip()
+        q_clean = re.sub(r"[?!.,;:~…\"'()\[\]{}]+", " ", q_asc)
+        q_clean = re.sub(r"\s+", " ", q_clean).strip()
+        if not q_clean:
+            return None
+
+        # Never intercept messages containing substantive academic / situation keywords
+        if re.search(
+            r"\b(?:diem|thi|hoc\s+(?:bong|phi|lai|phan|tiep)|tot\s+nghiep|ren\s+luyen|bao\s+luu|"
+            r"nghi\s+hoc|chuyen\s+(?:can|truong|nganh)|giua\s+k[yi]|cuoi\s+k[yi]|tin\s+chi|"
+            r"quy\s+(?:che|dinh|trinh)|quyet\s+dinh|van\s+ban|tai\s+lieu|file|chung\s+chi|"
+            r"khoa\s+luan|thuc\s+tap|canh\s+bao|ky\s+luat|tai\s+nan|xe\s+tong|nam\s+vien|"
+            r"co\s+bau|mang\s+thai|thai\s+san|de\s+con|sinh\s+con|hoan\s+thi|phuc\s+khao|"
+            r"email|dien\s+thoai|lien\s+he|phong\s+\d+|k\d{2}|khoa\s+\d{2}|gpa|ielts|toeic)\b",
+            q_clean,
+        ):
+            return None
+
+        # 1. Pure greetings
+        if re.fullmatch(
+            r"(?:xin\s+chao|chao|hello|hi|hey|alo|helo|hii+)"
+            r"(?:\s+(?:ban|ad|admin|bot|tro\s+ly|neu|shop|buoi\s+(?:sang|trua|chieu|toi)|nhe|nha|a|oi))*",
+            q_clean,
+        ):
+            with tracer.span("s1.chitchat") as sp:
+                sp["detail"] = "greeting"
+            return Answer(
+                text=(
+                    "Xin chào! Mình là **Trợ lý Học vụ NEU**. Bạn có thể hỏi mình về quy chế đào tạo, "
+                    "điều kiện dự thi, tính điểm/xếp loại tốt nghiệp, học bổng, điểm rèn luyện, nghỉ học tạm thời, "
+                    "hoãn thi hoặc tải văn bản quy chế chính thức nhé."
+                ),
+                citations=[],
+                path="S1",
+                intent="other",
+                confidence=0.99,
+            )
+
+        # 2. Thanks, acknowledgments, and goodbyes (including "mình cảm ơn", "em cảm ơn", "oke cảm ơn")
+        if re.fullmatch(
+            r"(?:(?:da|vang|u|uh|um|uk|ok|oke|okay|okie|oki|minh|em|toi|to)\s+)*"
+            r"(?:ok|oke|okay|okie|oki|tot\s+qua|hay\s+qua|hieu\s+roi|ro\s+roi|"
+            r"duoc\s+roi|on\s+roi|tuyet|cam\s+on|thank\s+you|thanks|thank|tks|tkx|ty|tam\s+biet|bye|bai)"
+            r"(?:\s+(?:da|vang|ok|oke|okay|okie|oki|cam\s+on|thank\s+you|thanks|thank|tks|ty|hieu\s+roi|"
+            r"ro\s+roi|duoc\s+roi|tam\s+biet|bye|ban|ad|admin|bot|tro\s+ly|nhieu|lam|nhe|nha|a|oi|hen\s+gap\s+lai))*",
+            q_clean,
+        ):
+            with tracer.span("s1.chitchat") as sp:
+                sp["detail"] = "thanks/ack"
+            return Answer(
+                text="Không có gì ạ! Nếu bạn cần tra cứu thêm quy chế hay thủ tục học vụ NEU thì cứ nhắn mình nhé.",
+                citations=[],
+                path="S1",
+                intent="other",
+                confidence=0.99,
+            )
+
+        # 3. Bare confusion / surprised reactions without a concrete topic ("hả gì vậy bạn", "ủa gì vậy", "gì thế")
+        if re.fullmatch(
+            r"(?:ha|ua|o|oi|troi|khoan|what|wtf|huh|eh)?"
+            r"(?:\s*(?:cai\s+)?(?:gi|sao)\s+(?:vay|the|zay|day|co|nua|la\s+sao)|"
+            r"\s*noi\s+gi\s+(?:vay|the|day)|"
+            r"\s*sao\s+lai\s+(?:the|vay|nhu\s+vay|nhu\s+the)|"
+            r"\s*(?:khong|chua)\s+hieu(?:\s+(?:gi|lam|noi|gi\s+ca))?|"
+            r"\s*ha|\s*ua|\s*wtf|\s*huh)"
+            r"(?:\s+(?:ban|ad|admin|bot|tro\s+ly|oi|nhi|vay|the|a|trai|troi))*",
+            q_clean,
+        ):
+            with tracer.span("s1.chitchat") as sp:
+                sp["detail"] = "clarify_confusion"
+            return Answer(
+                text=(
+                    "Xin lỗi bạn nếu câu trả lời trước chưa rõ hoặc chưa đúng ý! "
+                    "Bạn có thể nêu lại cụ thể tình huống hoặc câu hỏi học vụ NEU của bạn "
+                    "(ví dụ: nghỉ học tạm thời, hoãn thi, điều kiện dự thi, học bổng, tốt nghiệp...) "
+                    "để mình tra cứu đúng quy chế và hỗ trợ chính xác hơn nhé."
+                ),
+                citations=[],
+                path="S1",
+                intent="other",
+                confidence=0.95,
+            )
+
+        return None
+
+    def _check_academic_calculator(
+        self,
+        question: str,
+        cohort: int | None,
+        tracer: Tracer,
+    ) -> Answer | None:
+        """Multi-condition System-1 academic calculator for NEU graduation demotion (>5% retake / discipline)
+        and KKHT scholarship eligibility (4 simultaneous criteria under QĐ 110 Điều 5 & Điều 7).
+        """
+        q_low = strip_accents(question).lower().strip()
+
+        def _fnum(s: str) -> float:
+            return float(s.replace(",", "."))
+
+        def _fmt(v: float, dec: int = 2) -> str:
+            if dec == 0:
+                return str(int(v)) if v.is_integer() else f"{v:.1f}".replace(".", ",")
+            return f"{v:.{dec}f}".replace(".", ",")
+
+        # ---- A. Graduation Classification + Demotion Check (GPA + Retake > 5% / Discipline) ----
+        has_grad_cue = any(k in q_low for k in ("gpa", "tich luy", "tot nghiep", "xep loai", "ha bang", "ha bac", "giam mot muc"))
+        retake_frac = re.search(
+            r"(?:hoc\s+lai|thi\s+lai|no\s+mon)[^0-9]{0,20}(\d+(?:[.,]\d+)?)\s*(?:/|tren|trong(?:\s+tong)?)\s*(\d+(?:[.,]\d+)?)\s*(?:tin\s*chi|tc)?",
+            q_low,
+        )
+        if retake_frac is None:
+            m_ret = re.search(r"(?:hoc\s+lai)\s*(\d+(?:[.,]\d+)?)\s*(?:tin\s*chi|tc)\b", q_low)
+            m_tot = re.search(r"(?:tong(?:\s+so)?|toan\s+khoa|chuong\s+trinh)[^0-9]{0,18}(\d+(?:[.,]\d+)?)\s*(?:tin\s*chi|tc)\b", q_low)
+            if m_ret and m_tot:
+                retake_frac = (m_ret.group(1), m_tot.group(1))
+        retake_pct_m = re.search(r"(?:hoc\s+lai)[^0-9]{0,15}(\d+(?:[.,]\d+)?)\s*%", q_low)
+        has_disc_pos = bool(
+            re.search(r"\b(?:ky\s+luat|canh\s+cao)\b", q_low)
+            and not re.search(r"\b(?:khong|chua)\s+(?:bi\s+)?(?:ky\s+luat|canh\s+cao)\b", q_low)
+        )
+
+        if has_grad_cue and not ("hoc bong" in q_low) and (retake_frac is not None or retake_pct_m is not None or has_disc_pos):
+            gpa_m = re.search(
+                r"(?:gpa|dtbtl|diem\s+trung\s+binh(?:\s+tich\s+luy)?|diem\s+tich\s+luy|tich\s+luy)\s*(?:la|dat|=|:|duoc)?\s*(\d(?:[.,]\d{1,2})?)\b",
+                q_low,
+            )
+            if gpa_m is None:
+                # Fallback: decimal in 1.00..4.00
+                for cand in re.findall(r"(?<!\w)(\d[.,]\d{1,2})(?!\w)", q_low):
+                    val = _fnum(cand)
+                    if 1.0 <= val <= 4.0:
+                        gpa_m = cand
+                        break
+            if gpa_m is not None:
+                gpa = round(_fnum(gpa_m if isinstance(gpa_m, str) else gpa_m.group(1)), 2)
+                if 0.0 <= gpa <= 4.0:
+                    legacy = cohort is not None and cohort <= 62
+                    if legacy:
+                        if cohort <= 60:
+                            reg_label, cite = "QĐ 1212/QĐ-ĐHKTQD (K54–K60)", "QD_1212_QD_DHKTQD_Quy_dinh_dao_tao_tin_chi_2012 p.33"
+                        else:
+                            reg_label, cite = "QĐ 389/QĐ-ĐHKTQD (K61–K62)", "389-Quyche-Daotao-Daihoc-K61-62 p.15"
+                    else:
+                        reg_label, cite = "Điều 18 QĐ 712/QĐ-ĐHKTQD (K63 trở đi)", "QD_712_2025_Quy_che_dao_tao_DHKTQD_Phan_1_Trang_1_33 p.20"
+
+                    if gpa >= 3.60:
+                        base_rank = "Xuất sắc"
+                    elif gpa >= 3.20:
+                        base_rank = "Giỏi"
+                    elif gpa >= 2.50:
+                        base_rank = "Khá"
+                    elif legacy and gpa >= 2.25:
+                        base_rank = "Trung bình khá"
+                    elif gpa >= 2.00:
+                        base_rank = "Trung bình"
+                    else:
+                        base_rank = "Chưa đủ điều kiện tốt nghiệp"
+
+                    pct: float | None = None
+                    retake_desc = "Không nêu"
+                    if isinstance(retake_frac, tuple):
+                        r_tc, t_tc = _fnum(retake_frac[0]), _fnum(retake_frac[1])
+                        if t_tc > 0:
+                            pct = (r_tc / t_tc) * 100.0
+                            retake_desc = f"{_fmt(r_tc, 0)}/{_fmt(t_tc, 0)} tín chỉ = **{_fmt(pct, 2)}%**"
+                    elif retake_frac is not None:
+                        r_tc, t_tc = _fnum(retake_frac.group(1)), _fnum(retake_frac.group(2))
+                        if t_tc > 0:
+                            pct = (r_tc / t_tc) * 100.0
+                            retake_desc = f"{_fmt(r_tc, 0)}/{_fmt(t_tc, 0)} tín chỉ = **{_fmt(pct, 2)}%**"
+                    elif retake_pct_m is not None:
+                        pct = _fnum(retake_pct_m.group(1))
+                        retake_desc = f"**{_fmt(pct, 2)}%**"
+
+                    over_5 = pct is not None and pct > 5.0
+                    demote_reasons: list[str] = []
+                    if over_5:
+                        demote_reasons.append(f"tỷ lệ học lại {_fmt(pct, 2)}% > 5%")
+                    if has_disc_pos:
+                        demote_reasons.append("bị kỷ luật từ mức cảnh cáo trở lên")
+
+                    final_rank = base_rank
+                    demoted = False
+                    if base_rank in ("Xuất sắc", "Giỏi") and demote_reasons:
+                        final_rank = "Giỏi" if base_rank == "Xuất sắc" else "Khá"
+                        demoted = True
+
+                    rows_md = [
+                        "| Tiêu chí | Thông số của bạn | Ngưỡng quy định | Đánh giá |",
+                        "|---|---|---|---|",
+                        f"| Điểm TB tích lũy (GPA) | **{_fmt(gpa, 2)}** | Xuất sắc ≥ 3,60 · Giỏi ≥ 3,20 · Khá ≥ 2,50 | Hạng gốc: **{base_rank}** |",
+                    ]
+                    if pct is not None:
+                        rows_md.append(
+                            f"| Khối lượng học lại | {retake_desc} | Không vượt quá **5%** tổng số tín chỉ | "
+                            + ("❌ Vượt ngưỡng 5% (bị hạ 1 mức)" if over_5 else "✅ Trong ngưỡng ≤ 5%") + " |"
+                        )
+                    if has_disc_pos:
+                        rows_md.append("| Kỷ luật trong khóa học | Bị kỷ luật mức cảnh cáo | Không bị kỷ luật từ mức cảnh cáo trở lên | ❌ Bị hạ 1 mức |")
+
+                    if demoted:
+                        verdict = (
+                            f"**Kết luận:** Hạng tốt nghiệp của bạn **bị giảm đi 1 mức** — từ **{base_rank}** xuống **{final_rank}** "
+                            f"(do {', '.join(demote_reasons)}, theo {reg_label})."
+                        )
+                    elif base_rank in ("Xuất sắc", "Giỏi"):
+                        verdict = (
+                            f"**Kết luận:** Bạn **giữ nguyên xếp loại {final_rank}** (không bị hạ bậc theo {reg_label}, "
+                            "với điều kiện không bị kỷ luật từ mức cảnh cáo trở lên)."
+                        )
+                    else:
+                        verdict = (
+                            f"**Kết luận:** Xếp loại tốt nghiệp là **{final_rank}** theo {reg_label} "
+                            "(quy định giảm 1 mức chỉ áp dụng cho hạng Xuất sắc và Giỏi)."
+                        )
+
+                    text = "\n".join(rows_md) + "\n\n" + verdict
+                    with tracer.span("s1.score_calc") as sp:
+                        sp["detail"] = f"GradCalc GPA={gpa:.2f} pct={pct} disc={has_disc_pos} -> {base_rank}->{final_rank}"
+                    return Answer(text=text, citations=[cite], path="S1", intent="fact_lookup", confidence=0.97)
+
+        # ---- B. KKHT Scholarship 4-Condition Checker (QĐ 110 Điều 5 & Điều 7) ----
+        if any(k in q_low for k in ("hoc bong", "hbkkht", "hbkk")):
+            gpa_m = re.search(
+                r"(?:gpa|dtb(?:tl|c)?|diem\s+trung\s+binh(?:\s+tich\s+luy)?|hoc\s+tap)\s*(?:la|dat|=|:|duoc)?\s*(\d+(?:[.,]\d{1,2})?)\b",
+                q_low,
+            )
+            drl_m = re.search(
+                r"(?:drl|diem\s+ren\s+luyen|ren\s+luyen)\s*(?:la|dat|=|:|duoc)?\s*(\d{1,3}(?:[.,]\d{1,2})?)\b",
+                q_low,
+            )
+            tc_m = re.search(
+                r"(?:dang\s+ky|hoc|tich\s+luy|so\s+tin\s+chi|tong)?\s*(\d{1,2})\s*(?:tin\s*chi|tc)\b",
+                q_low,
+            )
+            # Detect course minimum grade / F-grade status
+            fail_course = bool(
+                (re.search(r"\b(?:diem\s+f|bi\s+f|truot\s+mon|rot\s+mon|co\s+mon\s+duoi\s+4[.,]5|mon\s+duoi\s+4[.,]5)\b", q_low)
+                 and not re.search(r"\b(?:khong|k)\s+(?:co\s+)?(?:bi\s+)?(?:diem\s+f|mon\s+(?:nao\s+)?duoi\s+4[.,]5|truot|rot)\b", q_low))
+            )
+            min_grade_m = re.search(r"(?:mon\s+thap\s+nhat|diem\s+thap\s+nhat|thap\s+nhat)\s*(?:la|=|:)?\s*(\d+(?:[.,]\d{1,2})?)", q_low)
+            min_grade_val = _fnum(min_grade_m.group(1)) if min_grade_m else None
+            if min_grade_val is not None and min_grade_val < 4.5:
+                fail_course = True
+            clean_course_stated = bool(
+                re.search(r"\b(?:khong\s+(?:co\s+)?(?:mon\s+(?:nao\s+)?(?:bi\s+)?(?:diem\s+f|duoi\s+4[.,]5)|diem\s+f|truot\s+mon)|tat\s+ca\s+(?:cac\s+)?(?:mon|hoc\s+phan)\s*(?:>=|tu|tren)\s*4[.,]5)\b", q_low)
+                or (min_grade_val is not None and min_grade_val >= 4.5)
+            )
+            disc_hb = bool(
+                re.search(r"\b(?:ky\s+luat|khien\s+trach|canh\s+cao)\b", q_low)
+                and not re.search(r"\b(?:khong|chua)\s+(?:bi\s+)?(?:ky\s+luat|khien\s+trach|canh\s+cao)\b", q_low)
+            )
+
+            provided_count = sum(x is not None for x in (gpa_m, drl_m, tc_m)) + (1 if (fail_course or clean_course_stated or disc_hb) else 0)
+            if provided_count >= 2 and (gpa_m is not None or drl_m is not None):
+                is_year1 = bool(re.search(r"\b(?:nam\s+thu\s+(?:nhat|1)|nam\s+(?:nhat|1)|sinh\s+vien\s+nam\s+1)\b", q_low))
+                min_tc = 12 if is_year1 else 15
+                rank_order = {"Chưa đạt": 0, "Khá": 1, "Giỏi": 2, "Xuất sắc": 3}
+
+                gpa_rank: str | None = None
+                gpa_disp = "Chưa cung cấp"
+                gpa_ok = True
+                if gpa_m is not None:
+                    gv = _fnum(gpa_m.group(1))
+                    if gv <= 4.0:
+                        gpa_disp = f"**{_fmt(gv, 2)}** (thang 4)"
+                        gpa_rank = "Xuất sắc" if gv >= 3.60 else ("Giỏi" if gv >= 3.20 else ("Khá" if gv >= 2.50 else "Chưa đạt"))
+                    elif gv <= 10.0:
+                        gpa_disp = f"**{_fmt(gv, 2)}** (thang 10)"
+                        gpa_rank = "Xuất sắc" if gv >= 9.0 else ("Giỏi" if gv >= 8.0 else ("Khá" if gv >= 7.0 else "Chưa đạt"))
+                    if gpa_rank == "Chưa đạt":
+                        gpa_ok = False
+
+                drl_rank: str | None = None
+                drl_disp = "Chưa cung cấp"
+                drl_ok = True
+                if drl_m is not None:
+                    dv = _fnum(drl_m.group(1))
+                    drl_disp = f"**{_fmt(dv, 0)}** điểm"
+                    drl_rank = "Xuất sắc" if dv >= 90 else ("Giỏi" if dv >= 80 else ("Khá" if dv >= 65 else "Chưa đạt"))
+                    if drl_rank == "Chưa đạt":
+                        drl_ok = False
+
+                tc_val = int(tc_m.group(1)) if tc_m is not None else None
+                tc_ok = True if tc_val is None else (tc_val >= min_tc)
+                tc_disp = f"**{tc_val} tín chỉ**" if tc_val is not None else "Chưa cung cấp"
+
+                course_ok = (not fail_course) and (not disc_hb)
+                if fail_course:
+                    course_disp = f"Có môn < 4,5 / điểm F" + (f" (thấp nhất {_fmt(min_grade_val, 1)})" if min_grade_val is not None else "")
+                elif disc_hb:
+                    course_disp = "Bị kỷ luật (khiển trách/cảnh cáo)"
+                elif clean_course_stated:
+                    course_disp = (f"Thấp nhất {_fmt(min_grade_val, 1)} ≥ 4,5" if min_grade_val is not None else "Không có môn < 4,5 / điểm F")
+                else:
+                    course_disp = "Chưa nêu rõ (cần đạt ≥ 4,5 mọi học phần)"
+
+                rows_md = [
+                    "| Tiêu chí (QĐ 110) | Dữ liệu của bạn | Yêu cầu tối thiểu | Kết quả |",
+                    "|---|---|---|---|",
+                    f"| 1. Điểm học tập (ĐTB) | {gpa_disp} | Khá trở lên (≥ 7,0 thang 10 / ≥ 2,50 thang 4) | "
+                    + (f"✅ Đạt mức **{gpa_rank}**" if (gpa_rank and gpa_ok) else ("❌ Chưa đạt" if gpa_rank else "⚠️ Cần bổ sung")) + " |",
+                    f"| 2. Điểm rèn luyện (ĐRL) | {drl_disp} | Khá trở lên (≥ 65; Tốt ≥ 80; Xuất sắc ≥ 90) | "
+                    + (f"✅ Đạt mức **{'Tốt' if drl_rank == 'Giỏi' else drl_rank}**" if (drl_rank and drl_ok) else ("❌ Chưa đạt" if drl_rank else "⚠️ Cần bổ sung")) + " |",
+                    f"| 3. Số tín chỉ học lần đầu | {tc_disp} | ≥ **{min_tc} tín chỉ** ({'năm thứ nhất' if is_year1 else 'năm 2–4'}, không tính GDTC/GDQP/học lại) | "
+                    + ("✅ Đạt" if (tc_val is not None and tc_ok) else ("❌ Thiếu tín chỉ" if tc_val is not None else "⚠️ Cần bổ sung")) + " |",
+                    f"| 4. Điểm mọi học phần & Kỷ luật | {course_disp} | Mọi môn ≥ 4,5 (thang 10) & không kỷ luật từ khiển trách | "
+                    + ("✅ Đạt" if (course_ok and clean_course_stated) else ("❌ Không đạt" if not course_ok else "⚠️ Lưu ý xác nhận")) + " |",
+                ]
+
+                failed_reasons: list[str] = []
+                if not gpa_ok:
+                    failed_reasons.append("điểm học tập dưới mức Khá")
+                if not drl_ok:
+                    failed_reasons.append("điểm rèn luyện dưới 65 (dưới loại Khá)")
+                if not tc_ok:
+                    failed_reasons.append(f"số tín chỉ đăng ký ({tc_val}) < {min_tc} tín chỉ")
+                if fail_course:
+                    failed_reasons.append("có học phần dưới 4,5 / điểm F")
+                if disc_hb:
+                    failed_reasons.append("bị kỷ luật từ mức khiển trách trở lên")
+
+                if failed_reasons:
+                    verdict = (
+                        f"**Kết luận:** ❌ **Chưa đủ điều kiện** xét học bổng khuyến khích học tập trong học kỳ này "
+                        f"(lý do: {', '.join(failed_reasons)} — theo Điều 5 QĐ 110/QĐ-ĐHKTQD)."
+                    )
+                else:
+                    ranks_have = [r for r in (gpa_rank, drl_rank) if r is not None]
+                    final_tier = min(ranks_have, key=lambda r: rank_order[r]) if ranks_have else "Khá"
+                    tier_rate = {"Xuất sắc": "110% mức Khá", "Giỏi": "105% mức Khá", "Khá": "100% học phí tháng tương ứng"}[final_tier]
+                    missing_note = ""
+                    if tc_val is None or not clean_course_stated:
+                        missing_note = " *(Lưu ý kiểm tra đủ số tín chỉ học lần đầu và không có học phần dưới 4,5 hoặc kỷ luật khiển trách trở lên.)*"
+                    verdict = (
+                        f"**Kết luận:** ✅ **Đủ điều kiện xét học bổng KKHT** — mức dự kiến: **Loại {final_tier}** "
+                        f"({tier_rate}, xét theo mức thấp hơn giữa ĐTB và ĐRL theo Điều 5 & Điều 7 QĐ 110/QĐ-ĐHKTQD; "
+                        f"kết quả cuối cùng xét từ cao xuống thấp theo quỹ học bổng từng khóa/ngành).{missing_note}"
+                    )
+
+                text = "\n".join(rows_md) + "\n\n" + verdict
+                with tracer.span("s1.score_calc") as sp:
+                    sp["detail"] = f"ScholarshipCalc gpa={gpa_rank} drl={drl_rank} tc={tc_val} ok={not failed_reasons}"
+                return Answer(
+                    text=text,
+                    citations=["QD_110_Quy_che_xet_cap_hoc_bong p.4", "QD_110_Quy_che_xet_cap_hoc_bong p.6"],
+                    path="S1",
+                    intent="fact_lookup",
+                    confidence=0.97,
+                )
+
+        return None
+
     def _classify_numeric_score(
         self,
         question: str,
@@ -320,21 +738,21 @@ class Orchestrator:
         on queries like '3.72 tốt nghiệp loại xuất sắc chứ', '3.8 là tốt nghiệp loại gì',
         '85 điểm rèn luyện là loại gì', or '4.3 có qua môn không'.
         """
-        q_low = question.lower().strip()
+        q_low = strip_accents(question).lower().strip()
         # Skip questions asking for ranges, schedules, fees, or non-score lookups
         if re.search(
-            r"\b(?:bao nhiêu|từ\s+\d|khác nhau|so sánh|phân biệt|cảnh báo|học bổng|tín chỉ|"
-            r"lịch thi|phòng thi|ngày nào|khi nào|học phí|chỉ tiêu|thời hạn|lệ phí)\b",
+            r"\b(?:bao nhieu|tu\s+\d|khac nhau|so sanh|phan biet|canh bao|hoc bong|tin chi|"
+            r"lich thi|phong thi|ngay nao|khi nao|hoc phi|chi tieu|thoi han|le phi)\b",
             q_low,
         ):
             return None
 
         # Strip cohort tags, doc numbers, 4-digit years, semester/class/floor ordinals before extracting scores
-        scrubbed = re.sub(r"\b(?:khóa\s*k?|k)\s*\d{2}\b", " ", q_low)
-        scrubbed = re.sub(r"\b(?:qđ|quyết\s+định|thông\s+tư|công\s+văn|điều|khoản)\s*(?:số\s*)?\d+\b", " ", scrubbed)
-        scrubbed = re.sub(r"\b(?:học\s*kỳ|kỳ|lớp|phần|tầng|cửa\s*số|bậc|lần|năm\s+học)\s*\d+\b", " ", scrubbed)
+        scrubbed = re.sub(r"\b(?:khoa\s*k?|k)\s*\d{2}\b", " ", q_low)
+        scrubbed = re.sub(r"\b(?:qd|quyet\s+dinh|thong\s+tu|cong\s+van|dieu|khoan)\s*(?:so\s*)?\d+\b", " ", scrubbed)
+        scrubbed = re.sub(r"\b(?:hoc\s*ky|ky|lop|phan|tang|cua\s*so|bac|lan|nam\s+hoc)\s*\d+\b", " ", scrubbed)
         scrubbed = re.sub(r"\b(?:19|20)\d{2}\b", " ", scrubbed)
-        scrubbed = re.sub(r"\b(?:thang|hệ)\s+(?:điểm\s+)?(?:4|10|100)\b", " ", scrubbed)
+        scrubbed = re.sub(r"\b(?:thang|he)\s+(?:diem\s+)?(?:4|10|100)\b", " ", scrubbed)
         nums = re.findall(r"(?<!\w)(\d{1,3}(?:[.,]\d{1,3})?)(?!\w)", scrubbed)
         if len(nums) != 1:
             return None
@@ -350,25 +768,27 @@ class Orchestrator:
 
         def _detect_asked_rank(text: str, *, drl: bool = False) -> str | None:
             ranks = (
-                ("xuất sắc", "tốt", "giỏi", "khá", "trung bình", "yếu", "kém")
+                (("xuat sac", "xuất sắc"), ("tot", "tốt"), ("gioi", "giỏi"), ("kha", "khá"),
+                 ("trung binh", "trung bình"), ("yeu", "yếu"), ("kem", "kém"))
                 if drl
-                else ("trung bình khá", "xuất sắc", "giỏi", "khá", "trung bình")
+                else (("trung binh kha", "trung bình khá"), ("xuat sac", "xuất sắc"), ("gioi", "giỏi"),
+                      ("kha", "khá"), ("trung binh", "trung bình"))
             )
-            for r in ranks:
-                if r == "trung bình" and re.search(r"điểm\s+trung\s+bình", text):
-                    cleaned = re.sub(r"điểm\s+trung\s+bình(?:\s+(?:chung|tích lũy))?", " ", text)
-                    if re.search(r"(?<!\w)trung bình(?!\w)", cleaned):
-                        return r
-                elif r == "tốt":
-                    cleaned = re.sub(r"tốt\s+nghiệp", " ", text)
-                    if re.search(r"(?<!\w)tốt(?!\w)", cleaned):
-                        return r
-                elif re.search(rf"(?<!\w){re.escape(r)}(?!\w)", text):
-                    return r
+            for asc, disp in ranks:
+                if asc == "trung binh" and re.search(r"diem\s+trung\s+binh", text):
+                    cleaned = re.sub(r"diem\s+trung\s+binh(?:\s+(?:chung|tich luy))?", " ", text)
+                    if re.search(r"(?<!\w)trung binh(?!\w)", cleaned):
+                        return disp
+                elif asc == "tot":
+                    cleaned = re.sub(r"tot\s+nghiep", " ", text)
+                    if re.search(r"(?<!\w)tot(?!\w)", cleaned):
+                        return disp
+                elif re.search(rf"(?<!\w){re.escape(asc)}(?!\w)", text):
+                    return disp
             return None
 
         # 1. Điểm rèn luyện (thang 100 — Điều 5, QĐ 1593)
-        if "rèn luyện" in q_low and 0.0 <= score <= 100.0:
+        if "ren luyen" in q_low and 0.0 <= score <= 100.0:
             if score >= 90:
                 rank, span_txt = "Xuất sắc", "từ 90 đến 100 điểm"
             elif score >= 80:
@@ -412,8 +832,8 @@ class Orchestrator:
         # 2. Xếp loại tốt nghiệp / học lực theo GPA thang 4 (QĐ 712 / QĐ 389 / QĐ 1212)
         if (
             0.0 <= score <= 4.0
-            and any(k in q_low for k in ("tốt nghiệp", "xếp loại", "gpa", "tích lũy", "học lực", "bằng"))
-            and not any(k in q_low for k in ("điểm chữ", "qua môn", "trượt môn", "học phần"))
+            and any(k in q_low for k in ("tot nghiep", "xep loai", "gpa", "tich luy", "hoc luc", "bang"))
+            and not any(k in q_low for k in ("diem chu", "qua mon", "truot mon", "hoc phan"))
         ):
             s2 = round(score, 2)
             legacy_cohort = cohort is not None and cohort <= 62
@@ -471,17 +891,30 @@ class Orchestrator:
             )
 
         # 3. Quy đổi điểm học phần thang 10 -> điểm chữ & thang 4 (Điều 11, QĐ 712 p.13)
+        # Match on accent-preserving lowercase `question.lower()` so polite particle 'ạ' ("được ạ", "là ạ")
+        # is NEVER stripped to 'a' and misread as letter grade A.
         asked_letter_m = re.search(
-            r"\b(?:được|đạt|bị|là)\s+(?:điểm(?:\s+chữ)?\s+)?(a\+|b\+|c\+|d\+|[a-df])(?![\w+])",
-            q_low,
+            r"\b(?:được|duoc|đạt|dat|bị|bi|là|la)\s+(?:(?:điểm|diem)(?:\s+(?:chữ|chu))?\s+)?(a\+|b\+|c\+|d\+|[a-df])(?![\w+])",
+            question.lower(),
         )
         if (
             0.0 <= score <= 10.0
             and (
-                any(k in q_low for k in ("điểm chữ", "qua môn", "trượt môn", "đạt môn", "thang 4", "hệ 4", "quy đổi"))
+                bool(
+                    re.search(
+                        r"\b(?:diem\s+chu|qua\s+mon|truot\s+mon|dat\s+mon|thang\s+4|he\s+4|quy\s+doi)\b",
+                        q_low,
+                    )
+                )
                 or asked_letter_m is not None
             )
-            and not any(k in q_low for k in ("tốt nghiệp", "rèn luyện", "học bổng", "tòa nhà", "nhà a"))
+            and not any(
+                k in q_low
+                for k in (
+                    "tot nghiep", "ren luyen", "hoc bong", "toa nha", "nha a",
+                    "chuyen can", "giua ky", "giua ki", "qua trinh", "di thi", "du thi", "cam thi",
+                )
+            )
         ):
             s1 = round(score, 1)
             if s1 >= 9.0:
@@ -541,22 +974,24 @@ class Orchestrator:
         'điểm C là bao nhiêu điểm', 'bao nhiêu điểm thì bị F', 'bao nhiêu điểm thì qua môn'.
         The grade conversion table is identical across QĐ 712 (K63+), QĐ 389 (K61–K62), and QĐ 1212 (K54–K60).
         """
-        q_low = question.lower().strip()
+        q_low = strip_accents(question).lower().strip()
         # Exclude unrelated domains, legal clause references ("điểm a khoản 1"), comparisons, and procedures
         if re.search(
-            r"\b(?:rèn luyện|tốt nghiệp|học bổng|tuyển sinh|xét tuyển|tổ hợp|khối\s+[a-d]|"
-            r"tòa\s*nhà|nhà\s+a|phòng\s+[a-f]|chứng chỉ|tiếng anh|ngoại ngữ|vstep|ielts|toeic|acca|"
-            r"khác nhau|so sánh|phân biệt|khoản\s+\d|điều\s+\d|học phí|tín chỉ|"
-            r"học lại|thi lại|cải thiện|cảnh báo|hủy|bảo lưu|miễn|rút|trả nợ|phúc khảo|thủ tục|"
-            r"làm sao|làm gì|như thế nào|thế nào|kiểu gì|có được|có bị|có phải học)\b",
+            r"\b(?:ren luyen|tot nghiep|hoc bong|tuyen sinh|xet tuyen|to hop|khoi\s+[a-d]|"
+            r"toa\s*nha|nha\s+a|phong\s+[a-f]|chung chi|tieng anh|ngoai ngu|vstep|ielts|toeic|acca|"
+            r"chuyen\s*can|giua\s*k[yi]|qua\s+trinh|cam\s+thi|di\s+thi|du\s+thi|"
+            r"khac nhau|so sanh|phan biet|khoan\s+\d|dieu\s+\d|hoc phi|tin chi|"
+            r"onegate|dang nhap|man hinh|microsoft|mat khau|tai khoan|xac nhan sinh vien|"
+            r"hoc lai|thi lai|cai thien|canh bao|huy|bao luu|mien|rut|tra no|phuc khao|thu tuc|"
+            r"lam sao|lam gi|nhu the nao|the nao|kieu gi|co duoc|co bi|co phai hoc)\b",
             q_low,
         ):
             return None
 
         # Skip if the user provided a concrete numeric score (handled by _classify_numeric_score)
-        scrubbed = re.sub(r"\b(?:khóa\s*k?|k)\s*\d{2}\b", " ", q_low)
-        scrubbed = re.sub(r"\b(?:qđ|quyết\s+định|điều|khoản)\s*(?:số\s*)?\d+\b", " ", scrubbed)
-        scrubbed = re.sub(r"\b(?:thang|hệ)\s+(?:điểm\s+)?(?:4|10|100)\b", " ", scrubbed)
+        scrubbed = re.sub(r"\b(?:khoa\s*k?|k)\s*\d{2}\b", " ", q_low)
+        scrubbed = re.sub(r"\b(?:qd|quyet\s+dinh|dieu|khoan)\s*(?:so\s*)?\d+\b", " ", scrubbed)
+        scrubbed = re.sub(r"\b(?:thang|he)\s+(?:diem\s+)?(?:4|10|100)\b", " ", scrubbed)
         if re.search(r"(?<!\w)\d+(?:[.,]\d+)?(?!\w)", scrubbed):
             return None
 
@@ -584,21 +1019,25 @@ class Orchestrator:
         }
 
         inquiry_cue = re.search(
-            r"\b(?:bao nhiêu|mấy|khoảng nào|từ\s+đâu|là gì|thang\s*(?:điểm\s*)?(?:10|4)|"
-            r"hệ\s*(?:10|4)|quy đổi|bằng|tương đương|tối thiểu|dưới|trên|cần|để)\b",
+            r"\b(?:bao nhieu|may|khoang nao|tu\s+dau|la gi|thang\s*(?:diem\s*)?(?:10|4)|"
+            r"he\s*(?:10|4)|quy doi|bang|tuong duong|toi thieu|duoi|tren|can|de)\b",
             q_low,
         )
         if not inquiry_cue:
             return None
 
         # Sub-case A: Specific letter grade (A+, A, B+, B, C+, C, D+, D, F)
+        # Match against accent-preserving lowercase `question.lower()` so Vietnamese polite particles
+        # ('được ạ', 'được à') are NEVER stripped to 'duoc a' and misclassified as letter grade A!
+        q_orig_low = question.lower()
         m_grades = re.findall(
-            r"(?:\b(?:được|đạt|bị|dính|lấy|ăn|điểm(?:\s+chữ)?|mức|chữ)\s+)(a\+|b\+|c\+|d\+|[a-df])(?![\w+])",
-            q_low,
+            r"(?:\b(?:được|duoc|đạt|dat|bị|bi|dính|dinh|lấy|lay|ăn|an|(?:điểm|diem)(?:\s+(?:chữ|chu))?|mức|muc|chữ|chu)\s+)"
+            r"(a\+|b\+|c\+|d\+|[a-df])(?![\w+])",
+            q_orig_low,
         )
-        if not m_grades and "điểm" in q_low:
+        if not m_grades and "diem" in q_low:
             m_grades = re.findall(
-                r"(?:^|(?<=\s))(A\+|B\+|C\+|D\+|[A-DF])(?=\s+(?:là|thì|bằng|tương đương|quy đổi|cần|từ|dưới)\b)",
+                r"(?:^|(?<=\s))(A\+|B\+|C\+|D\+|[A-DF])(?=\s+(?:là|la|thì|thi|bằng|bang|tương\s+đương|tuong\s+duong|quy\s+đổi|quy\s+doi|cần|can|từ|tu|dưới|duoi)\b)",
                 question,
             )
         unique_grades = list(dict.fromkeys(g.upper() for g in m_grades))
@@ -628,8 +1067,8 @@ class Orchestrator:
         # Sub-case B: Pass / fail threshold ("bao nhiêu điểm thì qua môn" / "dưới bao nhiêu điểm thì trượt môn")
         if (
             not unique_grades
-            and "điểm" in q_low
-            and re.search(r"\b(?:qua môn|đạt môn|trượt môn|rớt môn|tạch môn|không đạt)\b", q_low)
+            and "diem" in q_low
+            and re.search(r"\b(?:qua mon|dat mon|truot mon|rot mon|tach mon|khong dat)\b", q_low)
         ):
             text = (
                 f"Theo bảng quy đổi điểm học phần tại {reg_label}, điểm học phần đạt (qua môn) là "
@@ -648,18 +1087,30 @@ class Orchestrator:
 
         return None
 
-    def _match_official_contact(self, question: str, p_route: float, tau: float) -> Answer | None:
-        """Tra cứu trực tiếp Danh mục liên hệ công vụ chính thức (`official_contacts.json`) ở System 1."""
-        q_low = question.lower()
+    @staticmethod
+    def _is_action_or_situational_query(q_low: str) -> bool:
+        """True when a query asks what to do / how to handle a situation (not just a bare unit contact lookup)."""
+        return bool(
+            re.search(
+                r"\b(?:can lam gi|phai lam gi|nen lam gi|thi lam gi|lam gi\s+(?:de|bay gio|day|a)|"
+                r"lam sao|nhu the nao|khac phuc|xu ly|cach nao|co duoc\b[^?]{0,40}\bkhong|"
+                r"co bi\b[^?]{0,40}\bkhong|co phai\b[^?]{0,40}\bkhong)\b",
+                q_low,
+            )
+        )
+
+    def _find_official_contact(self, question: str):
+        """Find the best-matching OfficialContact from `official_contacts.json` (score >= 0.55), or None."""
+        q_low = strip_accents(question).lower()
         contact_cue = re.search(
-            r"\b(?:thông tin liên hệ|thông tin liên lạc|liên hệ|liên lạc|email|mail|điện thoại|số máy|sđt|hotline|tổng đài|địa chỉ|website)\b",
+            r"\b(?:thong tin lien he|thong tin lien lac|lien he|lien lac|email|mail|dien thoai|so may|sdt|hotline|tong dai|dia chi|website|thay co nao|bo phan nao)\b",
             q_low,
         )
         if not contact_cue:
             return None
-        # Nếu câu hỏi hỏi về chuyên viên/giảng viên cụ thể hoặc PII cá nhân, để System 2 tra văn bản quy trình & G3 lọc
+        # Nếu câu hỏi hỏi về chuyên viên/giảng viên cụ thể hoặc thủ tục học vụ riêng lẻ, ưu tiên tra quy trình
         if re.search(
-            r"\b(?:chuyên viên|giảng viên|cá nhân|di động|riêng|bảo lưu|hoãn thi|chuyển trường|chuyển ngành|thôi học)\b",
+            r"\b(?:chuyen vien|giang vien|ca nhan|di dong|rieng|bao luu|hoan thi|chuyen truong|chuyen nganh|thoi hoc|hoc ghep|dang ky hoc|lop rieng|huy dang ky)\b",
             q_low,
         ):
             return None
@@ -680,13 +1131,12 @@ class Orchestrator:
         if not q_toks:
             return None
 
-        # Tách từ khóa nhận diện nhanh viết tắt phổ biến của từng đơn vị
         unit_aliases: list[tuple[str, tuple[str, ...]]] = [
-            ("quan ly dao tao", ("qldt", "quan ly dao tao", "tuyen sinh")),
+            ("quan ly dao tao", ("qldt", "quan ly dao tao", "phong dao tao", "tuyen sinh")),
             ("cong tac chinh tri", ("ctsv", "ctctqlsv", "cong tac sinh vien", "quan ly sinh vien", "cong tac chinh tri")),
             ("tien tien", ("aep", "tien tien", "chat luong cao", "pohe")),
             ("dao tao tu xa", ("dttx", "tu xa")),
-            ("sau dai hoc", ("sdh", "sau dai hoc", "thac si", "tien si")),
+            ("sau dai hoc", ("sdh", "sau dai hoc", "thac si", "tien si", "cao hoc")),
             ("khao thi", ("khao thi", "dam bao chat luong")),
             ("tai chinh", ("tckt", "tai chinh", "ke toan", "hoc phi")),
             ("thanh tra", ("thanh tra", "phap che")),
@@ -697,6 +1147,13 @@ class Orchestrator:
         best_contact = None
         for c in contacts:
             u_clean = self._strip_accents(c.unit.lower())
+            # Tránh khớp nhầm đơn vị chuyên biệt (Sau đại học / Từ xa / AEP) khi câu hỏi chỉ viết chung "phòng đào tạo"
+            if "sau dai hoc" in u_clean and not any(
+                k in q_clean for k in ("sdh", "sau dai hoc", "thac si", "tien si", "cao hoc")
+            ):
+                continue
+            if "dao tao tu xa" in u_clean and not any(k in q_clean for k in ("dttx", "tu xa")):
+                continue
             u_toks = {t for t in norm_set(u_clean) if t not in noise}
             score = overlap_f1(q_toks, u_toks)
             if q_toks and u_toks:
@@ -712,6 +1169,49 @@ class Orchestrator:
 
         if best_contact is None or best_score < 0.55:
             return None
+        return best_contact, best_score
+
+    def _official_contact_chunk(self, question: str):
+        """Provide the matched official NEU unit contact as an extra grounded reference chunk for System 2
+        when a multi-part situational query asks both 'what to do' and 'who to contact'.
+        """
+        from quycheneu.types import Chunk
+
+        found = self._find_official_contact(question)
+        if found is None:
+            return None
+        c, _ = found
+        parts = [f"Thông tin liên hệ công vụ chính thức — {c.unit}:"]
+        if c.emails:
+            parts.append(f"Email: {', '.join(c.emails)}")
+        if c.phones:
+            parts.append(f"Điện thoại/Hotline: {', '.join(c.phones)}")
+        if c.website:
+            parts.append(f"Website: {c.website}")
+        if c.address:
+            parts.append(f"Địa chỉ: {c.address}")
+        src = c.source or "official_contacts.json"
+        return Chunk(
+            id=-150,
+            doc_id=0,
+            doc_title="Danh mục liên hệ công vụ chính thức",
+            page=0,
+            text="; ".join(parts),
+            kind="library",
+            label=f"Danh mục liên hệ công vụ chính thức ({src})",
+        )
+
+    def _match_official_contact(self, question: str, p_route: float, tau: float) -> Answer | None:
+        """Tra cứu trực tiếp Danh mục liên hệ công vụ chính thức (`official_contacts.json`) ở System 1."""
+        q_low = strip_accents(question).lower()
+        # Nếu câu hỏi có vế tình huống/hướng xử lý ("em cần làm gì", "khắc phục"...), KHÔNG chặn ở S1 —
+        # chuyển sang System 2 (kèm thẻ liên hệ công vụ) để trả lời đủ cả 2 ý.
+        if self._is_action_or_situational_query(q_low):
+            return None
+        found = self._find_official_contact(question)
+        if found is None:
+            return None
+        best_contact, best_score = found
         p = min(1.0, max(p_route, 0.85) * min(1.0, best_score * 1.1))
         if p < tau:
             return None
@@ -763,10 +1263,7 @@ class Orchestrator:
 
     @staticmethod
     def _strip_accents(text: str) -> str:
-        import unicodedata
-
-        text = text.replace("đ", "d").replace("Đ", "D")
-        return "".join(ch for ch in unicodedata.normalize("NFKD", text) if not unicodedata.combining(ch))
+        return strip_accents(text)
 
     def _fetch(self, question: str, p_route: float, tau: float, *,
                session_id: str | None = None) -> Answer | None:

@@ -16,6 +16,27 @@
   let currentAdminTab = "overview";
   let cachedDocs = [];
   let evalPollTimer = null;
+  let cachedProviderModels = {
+    groq: [
+      { id: "openai/gpt-oss-120b", label: "openai/gpt-oss-120b (Mặc định · Suy luận mạnh)" },
+      { id: "llama-3.3-70b-versatile", label: "llama-3.3-70b-versatile (Llama 3.3 70B · Nhanh & tiếng Việt tốt)" },
+      { id: "qwen/qwen3-32b", label: "qwen/qwen3-32b (Qwen3 32B · Mạnh tiếng Việt)" },
+      { id: "llama-3.1-8b-instant", label: "llama-3.1-8b-instant (Llama 3.1 8B · Siêu nhanh, hạn mức cao)" },
+    ],
+    gemini: [
+      { id: "gemini-3.8-flash", label: "gemini-3.8-flash (Mặc định · Cân bằng tốc độ & chất lượng)" },
+      { id: "gemini-3.5-flash-lite", label: "gemini-3.5-flash-lite (Nhẹ · Tiết kiệm quota Free Tier)" },
+    ],
+    ollama: [
+      { id: "qwen2.5:3b", label: "qwen2.5:3b (Mặc định · Nhẹ, chạy mượt RAM 8GB)" },
+      { id: "qwen2.5:7b", label: "qwen2.5:7b (Chất lượng cao · Cần RAM ≥ 12GB)" },
+      { id: "llama3.2:3b", label: "llama3.2:3b (Llama 3.2 3B cục bộ)" },
+    ],
+    extractive: [
+      { id: "extractive", label: "extractive (Trích xuất nguyên văn Offline · 0 LLM)" },
+    ],
+  };
+  let cachedProviderKeys = { groq: false, gemini: false };
 
   const $ = (id) => document.getElementById(id);
 
@@ -53,12 +74,14 @@
     return data;
   }
 
-  // ---- Indentation-aware safe Markdown renderer for User Guide ----
+  // ---- Indentation-aware safe Markdown renderer (tables, fenced code, lists, inline code) ----
   function renderMarkdown(md) {
     const lines = String(md || "").replace(/\r\n/g, "\n").split("\n");
     let html = "";
     /** @type {Array<{tag: "ul" | "ol", indent: number, liOpen: boolean}>} */
     const stack = [];
+    let inCode = false;
+    let codeBuf = [];
 
     const popList = () => {
       const top = stack.pop();
@@ -70,22 +93,67 @@
       while (stack.length) popList();
     };
     const inline = (s) => {
-      // Protect inline code spans first so asterisks inside `code` are never parsed as emphasis
       const codes = [];
       let out = esc(s).replace(/`([^`]+)`/g, (_, code) => {
         codes.push(`<code>${code}</code>`);
         return `\u0000CODE${codes.length - 1}\u0000`;
       });
-      // Support nested italics inside bold (e.g. **... *...* ...**) cleanly
       out = out
         .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
         .replace(/(?<!\*)\*([^*\n]+?)\*(?!\*)/g, "<em>$1</em>");
       return out.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codes[Number(idx)]);
     };
+    const splitTableRow = (ln) => {
+      let s = ln.trim();
+      if (s.startsWith("|")) s = s.slice(1);
+      if (s.endsWith("|")) s = s.slice(0, -1);
+      return s.split("|").map((c) => c.trim());
+    };
+    const isTableSep = (ln) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(ln);
 
-    for (const raw of lines) {
+    for (let i = 0; i < lines.length; i++) {
+      const raw = lines[i];
+      const trimmed = raw.trim();
+      if (trimmed.startsWith("```")) {
+        closeAllLists();
+        if (!inCode) {
+          inCode = true;
+          codeBuf = [];
+        } else {
+          inCode = false;
+          html += `<pre><code>${esc(codeBuf.join("\n"))}</code></pre>`;
+          codeBuf = [];
+        }
+        continue;
+      }
+      if (inCode) {
+        codeBuf.push(raw);
+        continue;
+      }
+
+      // GFM Markdown table: header row + separator row (`|---|---|`)
+      if (trimmed.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+        closeAllLists();
+        const headers = splitTableRow(trimmed);
+        i += 2;
+        const bodyRows = [];
+        while (i < lines.length && lines[i].trim().includes("|") && lines[i].trim() !== "") {
+          bodyRows.push(splitTableRow(lines[i]));
+          i++;
+        }
+        i--; // step back so for-loop increment lands on next line
+        html += `<div class="md-table-wrap"><table class="md-table"><thead><tr>` +
+          headers.map((h) => `<th>${inline(h)}</th>`).join("") +
+          `</tr></thead><tbody>` +
+          bodyRows.map((row) =>
+            `<tr>` + headers.map((_, ci) => `<td>${inline(row[ci] ?? "")}</td>`).join("") + `</tr>`
+          ).join("") +
+          `</tbody></table></div>`;
+        continue;
+      }
+
       const indent = (raw.match(/^[ \t]*/) || [""])[0].replace(/\t/g, "  ").length;
-      const line = raw.trim();
+      const line = trimmed;
       if (!line) { closeAllLists(); continue; }
       if (line === "---") { closeAllLists(); html += "<hr/>"; continue; }
       if (line.startsWith("### ")) { closeAllLists(); html += `<h3>${inline(line.slice(4))}</h3>`; continue; }
@@ -93,7 +161,7 @@
       if (line.startsWith("# ")) { closeAllLists(); html += `<h1>${inline(line.slice(2))}</h1>`; continue; }
       if (line.startsWith("> ")) { closeAllLists(); html += `<blockquote>${inline(line.slice(2))}</blockquote>`; continue; }
 
-      const ulMatch = line.match(/^[-*]\s+(.*)$/);
+      const ulMatch = line.match(/^[-*•]\s+(.*)$/);
       const olMatch = line.match(/^(\d+)\.\s+(.*)$/);
       if (ulMatch || olMatch) {
         const tag = olMatch ? "ol" : "ul";
@@ -114,7 +182,6 @@
             stack[stack.length - 1].liOpen = false;
           }
         } else {
-          // Top-level list OR deeper nested sub-list inside current open <li>
           const startAttr = tag === "ol" && startNum !== 1 ? ` start="${startNum}"` : "";
           html += `<${tag}${startAttr}>`;
           stack.push({ tag, indent, liOpen: false });
@@ -126,6 +193,9 @@
 
       closeAllLists();
       html += `<p>${inline(line)}</p>`;
+    }
+    if (inCode && codeBuf.length) {
+      html += `<pre><code>${esc(codeBuf.join("\n"))}</code></pre>`;
     }
     closeAllLists();
     return html;
@@ -259,34 +329,267 @@
     box.scrollTop = box.scrollHeight;
   }
 
-  function appendBotAnswer(data) {
+  // ---- Inline Citation Preview Modal ----
+  let previewState = { docId: null, page: 1, totalPages: 1, query: "", answer: "" };
+
+  const PREVIEW_STOPWORDS = new Set([
+    "cua", "va", "la", "co", "cac", "nhung", "mot", "cho", "duoc", "trong", "khi",
+    "theo", "voi", "tai", "nay", "do", "neu", "thi", "nhung", "ban", "minh", "em",
+    "toi", "cung", "rat", "hay", "hoac", "nhu", "sau", "truoc", "ve", "tu", "den",
+    "khong", "can", "van", "the", "nao", "bao", "nhieu", "huhu", "lo", "da", "se",
+    "bi", "de", "ma", "con", "hon", "khac", "day", "roi", "viec", "nay", "kia",
+  ]);
+
+  function foldVi(str) {
+    return String(str || "")
+      .replace(/đ/g, "d")
+      .replace(/Đ/g, "D")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase();
+  }
+
+  function extractContentTokens(str) {
+    const cleaned = foldVi(str)
+      .replace(/\[\d+(?:\s*[,;]\s*\d+)*\]/g, " ")
+      .replace(/[^a-z0-9.,]+/g, " ");
+    const raw = cleaned.split(/\s+/).filter(Boolean);
+    const tokens = [];
+    for (const w of raw) {
+      const t = w.replace(/^[.,]+|[.,]+$/g, "");
+      if (!t) continue;
+      if (/^\d+(?:[.,]\d+)?$/.test(t)) {
+        tokens.push(t.replace(",", "."));
+      } else if (t.length >= 2 && !PREVIEW_STOPWORDS.has(t)) {
+        tokens.push(t);
+      }
+    }
+    return tokens;
+  }
+
+  function extractBigrams(tokens) {
+    const out = new Set();
+    for (let i = 0; i < tokens.length - 1; i++) {
+      out.add(tokens[i] + " " + tokens[i + 1]);
+    }
+    return out;
+  }
+
+  function extractNums(str) {
+    const m = String(str || "").match(/\b\d+(?:[.,]\d+)?\b/g) || [];
+    return new Set(
+      m.map((x) => {
+        const norm = x.replace(",", ".");
+        const f = Number(norm);
+        return Number.isFinite(f) ? String(f) : norm;
+      })
+    );
+  }
+
+  function splitAnswerSentences(answerStr) {
+    const cleaned = String(answerStr || "")
+      .replace(/\*\*|__|`/g, "")
+      .replace(/\[\d+(?:\s*[,;]\s*\d+)*\]/g, "")
+      .trim();
+    if (!cleaned) return [];
+    return cleaned
+      .split(/(?<=[.!?])\s+|\n+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 10);
+  }
+
+  function scoreBlockAgainstText(blockText, refSentences, fallbackQuery) {
+    const bToks = extractContentTokens(blockText);
+    if (bToks.length < 3) return 0;
+    const bSet = new Set(bToks);
+    const bBi = extractBigrams(bToks);
+    const bNums = extractNums(blockText);
+
+    let best = 0;
+    const evalSent = (sent, weight = 1.0) => {
+      const sToks = extractContentTokens(sent);
+      if (!sToks.length) return 0;
+      const sSet = new Set(sToks);
+      let wordHits = 0;
+      for (const t of sSet) {
+        if (bSet.has(t)) wordHits++;
+      }
+      const wordCov = wordHits / sSet.size;
+
+      const sBi = extractBigrams(sToks);
+      let biCov = wordCov;
+      if (sBi.size > 0) {
+        let biHits = 0;
+        for (const bg of sBi) {
+          if (bBi.has(bg)) biHits++;
+        }
+        biCov = biHits / sBi.size;
+      }
+
+      const sNums = extractNums(sent);
+      let numBonus = 0;
+      if (sNums.size > 0) {
+        let nHits = 0;
+        for (const n of sNums) {
+          if (bNums.has(n)) nHits++;
+        }
+        numBonus = 0.18 * (nHits / sNums.size);
+      }
+
+      return weight * (0.52 * wordCov + 0.36 * biCov + numBonus);
+    };
+
+    for (const s of refSentences) {
+      best = Math.max(best, evalSent(s, 1.0));
+    }
+    if (fallbackQuery) {
+      const qScore = evalSent(fallbackQuery, refSentences.length ? 0.55 : 1.0);
+      best = Math.max(best, qScore);
+    }
+    return best;
+  }
+
+  function renderHighlightedChunks(chunks, answerStr, queryStr) {
+    const refSentences = splitAnswerSentences(answerStr);
+    const blocks = [];
+
+    // Break each chunk into clean paragraph/clause units (or sentences if a single long block)
+    const parsedChunks = chunks.map((ch, cIdx) => {
+      const rawParas = String(ch.text || "")
+        .split(/\n+/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      const isSingleLong = rawParas.length === 1 && rawParas[0].length > 340;
+      const units = isSingleLong
+        ? rawParas[0].split(/(?<=[.!?])\s+/).map((u) => u.trim()).filter(Boolean)
+        : rawParas;
+      const unitEntries = units.map((u, uIdx) => {
+        const score = scoreBlockAgainstText(u, refSentences, queryStr);
+        const entry = { cIdx, uIdx, text: u, score, isInline: isSingleLong, hit: false };
+        blocks.push(entry);
+        return entry;
+      });
+      return { ch, isSingleLong, units: unitEntries };
+    });
+
+    // Pick only the top 1–2 genuinely supporting passage(s) across the entire page
+    const ranked = blocks.filter((b) => b.score >= 0.24).sort((a, b) => b.score - a.score);
+    if (ranked.length) {
+      const topScore = ranked[0].score;
+      ranked[0].hit = true;
+      for (let i = 1; i < ranked.length && i < 2; i++) {
+        if (ranked[i].score >= Math.max(0.34, topScore * 0.78)) {
+          ranked[i].hit = true;
+        }
+      }
+    }
+
+    return parsedChunks
+      .map(({ ch, isSingleLong, units }) => {
+        const hasHit = units.some((u) => u.hit);
+        const bodyHtml = isSingleLong
+          ? units
+              .map((u) => (u.hit ? `<mark class="cite-passage-inline">${esc(u.text)}</mark>` : esc(u.text)))
+              .join(" ")
+          : units
+              .map((u) =>
+                u.hit
+                  ? `<div class="cite-passage-hit"><span class="cite-hit-tag">✓ Đoạn chứa thông tin trả lời</span><div>${esc(u.text)}</div></div>`
+                  : `<div class="cite-passage-para">${esc(u.text)}</div>`
+              )
+              .join("");
+        return (
+          `<div class="cite-preview-chunk${hasHit ? " has-hit" : ""}">` +
+          (ch.topic ? `<div class="cite-preview-topic">📌 ${esc(ch.topic)}</div>` : "") +
+          `<div class="cite-preview-text">${bodyHtml}</div>` +
+          `</div>`
+        );
+      })
+      .join("");
+  }
+
+  async function openCitationPreview(docId, page, queryStr = "", answerStr = "") {
+    if (!docId) return;
+    previewState = {
+      docId,
+      page: Math.max(1, Number(page) || 1),
+      totalPages: 1,
+      query: queryStr || "",
+      answer: answerStr || "",
+    };
+    $("modal-cite-preview").classList.remove("hidden");
+    $("cp-body").innerHTML = `<div style="color:var(--text-muted);font-size:13.5px;">⏳ Đang tải nội dung trang ${previewState.page}...</div>`;
+    try {
+      const qs = new URLSearchParams({
+        page: String(previewState.page),
+        session_id: sessionId,
+        q: previewState.query,
+      });
+      const data = await api(`/api/user/docs/${docId}/preview?${qs}`);
+      previewState.page = data.page;
+      previewState.totalPages = data.total_pages;
+      $("cp-title").textContent = `📄 ${data.title}`;
+      $("cp-meta").innerHTML =
+        `${data.doc_number ? `<strong>${esc(data.doc_number)}</strong> · ` : ""}` +
+        `${data.effective_date ? `Hiệu lực: ${esc(data.effective_date)} · ` : ""}` +
+        `${esc(data.validity_label)} · Phạm vi: ${esc(data.audience)}`;
+      $("cp-page-label").textContent = `Trang ${data.page} / ${data.total_pages}`;
+      $("btn-cp-prev").disabled = data.page <= 1;
+      $("btn-cp-next").disabled = data.page >= data.total_pages;
+      const dlBtn = $("btn-cp-download");
+      dlBtn.href = data.download_url;
+      dlBtn.setAttribute("download", data.filename || "");
+
+      if (!data.chunks.length) {
+        $("cp-body").innerHTML = `<div style="color:var(--text-muted);">Không có đoạn văn bản nào trên trang này.</div>`;
+      } else {
+        $("cp-body").innerHTML = renderHighlightedChunks(data.chunks, previewState.answer, previewState.query);
+        const firstHit = $("cp-body").querySelector(".cite-passage-hit, .cite-passage-inline");
+        if (firstHit) {
+          requestAnimationFrame(() => firstHit.scrollIntoView({ behavior: "smooth", block: "center" }));
+        }
+      }
+    } catch (err) {
+      $("cp-body").innerHTML = `<div style="color:var(--red);">⚠️ ${esc(err.message)}</div>`;
+    }
+  }
+
+  function appendBotAnswer(data, targetDiv = null, userQuestion = "") {
     const box = $("chat-messages");
-    const div = document.createElement("div");
+    const div = targetDiv || document.createElement("div");
     div.className = "msg bot";
 
     let html = "";
     if (data.resolved_question) {
       html += `<div class="context-banner">🔗 <strong>Đã nối ngữ cảnh hội thoại:</strong> ${esc(data.resolved_question)}</div>`;
     }
-    html += `<div>${esc(data.text).replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")}</div>`;
+    const displayAnswer =
+      (data.text || "").trim() === "I don't know based on your documents."
+        ? "Hiện chưa tìm thấy đủ căn cứ trong các văn bản hiện có để trả lời chắc chắn câu hỏi này. Bạn hãy thử nêu rõ hơn môn học, khóa học hoặc nội dung cần tra cứu nhé."
+        : data.text;
+    html += `<div class="bot-md">${renderMarkdown(displayAnswer)}</div>`;
 
     if (data.download_url) {
       html += `<div style="margin-top:10px;"><a class="btn btn-primary btn-sm" href="${esc(data.download_url)}" target="_blank">⬇️ Tải văn bản gốc: ${esc(data.download_name || "file")}</a></div>`;
     }
     const citeItems = (data.citation_links && data.citation_links.length)
       ? data.citation_links
-      : (data.citations || []).map((c) => ({ label: c, download_url: null, filename: null }));
+      : (data.citations || []).map((c) => ({ label: c, doc_id: null, page: null, download_url: null, filename: null }));
     if (citeItems.length) {
       html += `<div class="citations-bar"><span style="font-size:12px;font-weight:700;color:var(--text-muted);align-self:center;">Nguồn trích dẫn:</span>` +
-        citeItems.map((c) =>
-          c.download_url
-            ? `<a class="cite-chip cite-link" href="${esc(c.download_url)}" target="_blank" download title="Bấm để tải văn bản gốc: ${esc(c.filename || c.label)}">📄 ${esc(c.label)} <span class="cite-dl">⬇</span></a>`
-            : `<span class="cite-chip">📄 ${esc(c.label)}</span>`
-        ).join("") +
+        citeItems.map((c) => {
+          if (c.doc_id) {
+            return `<button type="button" class="cite-chip cite-preview-btn" data-doc-id="${c.doc_id}" data-page="${c.page || 1}" title="Bấm để xem trước đoạn nguồn gốc tại chỗ (kèm nút tải file)">📄 ${esc(c.label)} <span class="cite-dl">👁️</span></button>`;
+          }
+          if (c.download_url) {
+            return `<a class="cite-chip cite-link" href="${esc(c.download_url)}" target="_blank" download>📄 ${esc(c.label)} <span class="cite-dl">⬇</span></a>`;
+          }
+          return `<span class="cite-chip">📄 ${esc(c.label)}</span>`;
+        }).join("") +
         `</div>`;
     }
     if (data.version_note) {
-      html += `<div class="version-banner">${esc(data.version_note).replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")}</div>`;
+      html += `<div class="version-banner">${renderMarkdown(data.version_note)}</div>`;
     }
 
     const badgeClass = data.path === "S1" ? "badge-s1" : (data.path === "BLOCKED" ? "badge-blocked" : "badge-s2");
@@ -303,6 +606,18 @@
       `<span>LLM: ${data.llm_calls} lần</span>` +
       `</div>`;
 
+    if (data.trace_id && data.path !== "BLOCKED") {
+      html += `<div class="feedback-bar" data-trace-id="${esc(data.trace_id)}">` +
+        `<span>Câu trả lời này có hữu ích?</span>` +
+        `<button type="button" class="fb-btn fb-up" data-rating="1">👍 Hữu ích</button>` +
+        `<button type="button" class="fb-btn fb-down" data-rating="-1">👎 Chưa chính xác</button>` +
+        `<span class="fb-status"></span>` +
+        `<div class="fb-comment-wrap hidden">` +
+        `<input type="text" class="fb-comment-input" placeholder="Góp ý ngắn (VD: sai khóa áp dụng, thiếu điều kiện...)..." />` +
+        `<button type="button" class="btn btn-primary btn-sm fb-send-comment">Gửi góp ý</button>` +
+        `</div></div>`;
+    }
+
     if (data.steps && data.steps.length) {
       const rows = data.steps
         .map((s) => `<tr><td><code>${esc(s.name)}</code></td><td>${esc(s.detail)}</td><td>${s.ms} ms</td></tr>`)
@@ -312,7 +627,60 @@
     }
 
     div.innerHTML = html;
-    box.appendChild(div);
+
+    // Bind inline citation preview buttons
+    div.querySelectorAll(".cite-preview-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        openCitationPreview(
+          Number(btn.dataset.docId),
+          Number(btn.dataset.page || 1),
+          userQuestion || "",
+          data.text || ""
+        );
+      });
+    });
+
+    // Bind 👍 / 👎 feedback loop
+    const fbBar = div.querySelector(".feedback-bar");
+    if (fbBar) {
+      const tid = fbBar.dataset.traceId;
+      const btnUp = fbBar.querySelector(".fb-up");
+      const btnDown = fbBar.querySelector(".fb-down");
+      const statusEl = fbBar.querySelector(".fb-status");
+      const commentWrap = fbBar.querySelector(".fb-comment-wrap");
+      const commentInput = fbBar.querySelector(".fb-comment-input");
+      const sendBtn = fbBar.querySelector(".fb-send-comment");
+
+      const submitFeedback = async (rating, comment = "") => {
+        try {
+          await api("/api/chat/feedback", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ trace_id: tid, rating, comment, session_id: sessionId }),
+          });
+          btnUp.classList.toggle("active-up", rating > 0);
+          btnDown.classList.toggle("active-down", rating < 0);
+          statusEl.textContent = rating > 0 ? "✓ Cảm ơn phản hồi của bạn!" : "✓ Đã ghi nhận để cải thiện kho tri thức.";
+          if (rating > 0) commentWrap.classList.add("hidden");
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      };
+
+      btnUp.addEventListener("click", () => submitFeedback(1, ""));
+      btnDown.addEventListener("click", () => {
+        commentWrap.classList.remove("hidden");
+        submitFeedback(-1, commentInput.value.trim());
+        commentInput.focus();
+      });
+      sendBtn.addEventListener("click", () => {
+        submitFeedback(-1, commentInput.value.trim());
+        commentWrap.classList.add("hidden");
+        toast("Đã gửi góp ý cho quản trị viên");
+      });
+    }
+
+    if (!targetDiv) box.appendChild(div);
     box.scrollTop = box.scrollHeight;
   }
 
@@ -324,22 +692,85 @@
     appendUserMsg(q);
     $("btn-send").disabled = true;
 
-    const thinking = document.createElement("div");
-    thinking.className = "msg bot";
-    thinking.textContent = "⏳ Đang tra cứu quy chế và kiểm chứng trích dẫn...";
-    $("chat-messages").appendChild(thinking);
-    $("chat-messages").scrollTop = $("chat-messages").scrollHeight;
+    const liveDiv = document.createElement("div");
+    liveDiv.className = "msg bot";
+    liveDiv.innerHTML =
+      `<div class="stream-status" data-role="status">⏳ Đang khởi tạo quy trình tra cứu...</div>` +
+      `<div class="stream-draft" data-role="draft"></div>`;
+    const box = $("chat-messages");
+    box.appendChild(liveDiv);
+    box.scrollTop = box.scrollHeight;
+
+    const statusEl = liveDiv.querySelector('[data-role="status"]');
+    const draftEl = liveDiv.querySelector('[data-role="draft"]');
 
     try {
-      const data = await api("/api/chat", {
+      const res = await fetch("/api/chat/stream", {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question: q, session_id: sessionId }),
+        body: JSON.stringify({
+          question: q,
+          session_id: sessionId,
+        }),
       });
-      thinking.remove();
-      appendBotAnswer(data);
+      if (!res.ok) {
+        let detail = "Lỗi máy chủ";
+        try {
+          const j = await res.json();
+          detail = j.detail || detail;
+        } catch (_) {}
+        throw new Error(detail);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+      let draftText = "";
+      let finalPayload = null;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let sepIdx;
+        while ((sepIdx = buffer.indexOf("\n\n")) !== -1) {
+          const rawEvent = buffer.slice(0, sepIdx);
+          buffer = buffer.slice(sepIdx + 2);
+          let evType = "message";
+          let dataLines = [];
+          for (const ln of rawEvent.split("\n")) {
+            if (ln.startsWith("event:")) evType = ln.slice(6).trim();
+            else if (ln.startsWith("data:")) dataLines.push(ln.slice(5).trim());
+          }
+          if (!dataLines.length) continue;
+          let parsed = null;
+          try { parsed = JSON.parse(dataLines.join("\n")); } catch (_) { continue; }
+          if (evType === "status" && parsed.message) {
+            statusEl.textContent = parsed.message;
+            if (parsed.stage === "s2.retry") {
+              draftText = "";
+              draftEl.textContent = "";
+            }
+          } else if (evType === "token" && parsed.delta) {
+            draftText += parsed.delta;
+            draftEl.textContent = draftText;
+            box.scrollTop = box.scrollHeight;
+          } else if (evType === "done") {
+            finalPayload = parsed;
+          } else if (evType === "error") {
+            throw new Error(parsed.detail || "Lỗi xử lý luồng phản hồi");
+          }
+        }
+      }
+
+      if (finalPayload) {
+        appendBotAnswer(finalPayload, liveDiv, q);
+      } else {
+        throw new Error("Luồng phản hồi kết thúc sớm.");
+      }
     } catch (e) {
-      thinking.remove();
+      liveDiv.remove();
       appendSystemNote("⚠️ " + e.message);
     } finally {
       $("btn-send").disabled = false;
@@ -407,9 +838,9 @@
 
       $("mvp-pillars-grid").innerHTML = `
         <div class="pillar-card">
-          <h4>1. 🤖 Model (Local LLM)</h4>
+          <h4>1. 🤖 Model (LLM / Cloud)</h4>
           <div class="pillar-meta">Đang chạy: <strong>${esc(p.model.active_backend)}</strong> (${esc(p.model.llm_model)})</div>
-          <div class="pillar-meta">Ollama: ${p.model.ollama_ready ? '<span class="badge badge-active">Sẵn sàng</span>' : '<span class="badge badge-amended">Offline fallback</span>'}</div>
+          <div class="pillar-meta">Trạng thái: ${p.model.ollama_ready ? '<span class="badge badge-active">Sẵn sàng</span>' : '<span class="badge badge-amended">Offline fallback</span>'}</div>
           <div class="pillar-meta" style="font-size:12px;">${esc(p.model.ollama_message)}</div>
         </div>
         <div class="pillar-card green">
@@ -442,8 +873,10 @@
       `;
 
       const s = data.settings;
+      if (data.provider_models) cachedProviderModels = data.provider_models;
+      if (data.provider_keys) cachedProviderKeys = data.provider_keys;
       $("cfg-llm-backend").value = s.llm_backend;
-      $("cfg-llm-model").value = s.llm_model;
+      syncModelSelector(s.llm_backend, s.llm_model);
       $("cfg-tau-fast").value = s.tau_fast;
       $("cfg-top-k").value = s.top_k;
       $("cfg-memory-turns").value = s.memory_turns;
@@ -960,12 +1393,97 @@
   });
 
   // Admin Overview Settings Form
+  function syncModelSelector(backend, currentModel = "") {
+    const sel = $("cfg-llm-model-select");
+    const customInput = $("cfg-llm-model");
+    const hint = $("cfg-llm-key-hint");
+    if (!sel || !customInput) return;
+
+    const presets = cachedProviderModels[backend] || [];
+    const cur = (currentModel || "").trim();
+    sel.innerHTML = "";
+    presets.forEach((m) => {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.label;
+      sel.appendChild(opt);
+    });
+    if (backend !== "extractive") {
+      const customOpt = document.createElement("option");
+      customOpt.value = "__custom__";
+      customOpt.textContent = "✏️ Tự nhập tên model khác...";
+      sel.appendChild(customOpt);
+    }
+
+    const matched = presets.find((m) => m.id.toLowerCase() === cur.toLowerCase());
+    if (matched) {
+      sel.value = matched.id;
+      customInput.style.display = "none";
+      customInput.value = matched.id;
+    } else if (cur && backend !== "extractive") {
+      // Only treat `cur` as custom if it looks compatible with the chosen backend; otherwise pick backend default
+      const looksGemini = cur.toLowerCase().startsWith("gemini-");
+      const looksOllama = cur.includes(":");
+      const incompatible =
+        (backend === "gemini" && !looksGemini) ||
+        (backend === "groq" && (looksGemini || looksOllama || cur.toLowerCase() === "extractive")) ||
+        (backend === "ollama" && (looksGemini || cur.includes("/") || cur.toLowerCase() === "extractive"));
+      if (incompatible && presets.length) {
+        sel.value = presets[0].id;
+        customInput.style.display = "none";
+        customInput.value = presets[0].id;
+      } else {
+        sel.value = "__custom__";
+        customInput.style.display = "block";
+        customInput.value = cur;
+      }
+    } else if (presets.length) {
+      sel.value = presets[0].id;
+      customInput.style.display = "none";
+      customInput.value = presets[0].id;
+    }
+
+    sel.disabled = backend === "extractive";
+    if (hint) {
+      if (backend === "groq" || backend === "gemini") {
+        const ready = cachedProviderKeys[backend];
+        const other = backend === "groq" ? "gemini" : "groq";
+        const otherReady = cachedProviderKeys[other];
+        hint.textContent = ready
+          ? `✓ Đã nhận API key ${backend.toUpperCase()}` + (otherReady ? ` · Có key ${other.toUpperCase()} dự phòng` : "")
+          : `⚠️ Chưa thấy API key cho ${backend.toUpperCase()} (sẽ tự hạ về Offline)`;
+      } else if (backend === "ollama") {
+        hint.textContent = "Chạy cục bộ qua Ollama (không cần API key Cloud).";
+      } else {
+        hint.textContent = "Chế độ trích xuất nguyên văn 0 LLM (không cần API key).";
+      }
+    }
+  }
+
+  $("cfg-llm-backend").addEventListener("change", () => {
+    syncModelSelector($("cfg-llm-backend").value, "");
+  });
+  $("cfg-llm-model-select").addEventListener("change", () => {
+    const sel = $("cfg-llm-model-select");
+    const customInput = $("cfg-llm-model");
+    if (sel.value === "__custom__") {
+      customInput.style.display = "block";
+      customInput.value = "";
+      customInput.focus();
+    } else {
+      customInput.style.display = "none";
+      customInput.value = sel.value;
+    }
+  });
+
   $("btn-refresh-overview").addEventListener("click", loadAdminOverview);
   $("settings-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const selVal = $("cfg-llm-model-select").value;
+    const chosenModel = selVal === "__custom__" ? $("cfg-llm-model").value.trim() : selVal;
     const payload = {
       llm_backend: $("cfg-llm-backend").value,
-      llm_model: $("cfg-llm-model").value.trim(),
+      llm_model: chosenModel,
       tau_fast: parseFloat($("cfg-tau-fast").value),
       top_k: parseInt($("cfg-top-k").value, 10),
       memory_turns: parseInt($("cfg-memory-turns").value, 10),
@@ -1113,23 +1631,119 @@
     }
   });
 
-  // Traces / Audit Subtabs
-  $("subtab-traces").addEventListener("click", () => {
-    $("traces-view").classList.remove("hidden");
-    $("audit-view").classList.add("hidden");
-    $("subtab-traces").classList.add("btn-primary");
-    $("subtab-audit").classList.remove("btn-primary");
-    loadAdminTraces();
-  });
-  $("subtab-audit").addEventListener("click", () => {
-    $("traces-view").classList.add("hidden");
-    $("audit-view").classList.remove("hidden");
-    $("subtab-audit").classList.add("btn-primary");
-    $("subtab-traces").classList.remove("btn-primary");
-    loadAdminAudit();
-  });
+  // ---- Admin: Knowledge Gap Analytics (Data Flywheel) ----
+  async function loadAdminKnowledgeGaps() {
+    try {
+      const data = await api("/api/admin/knowledge-gaps?limit=80");
+      const fb = data.feedback || {};
+      const cnt = data.counts || {};
+      const sat = fb.total ? `${(fb.satisfaction_rate * 100).toFixed(0)}%` : "–";
+      $("gaps-kpi-strip").innerHTML =
+        `<div class="kpi-card"><div class="kpi-val">${fb.thumbs_up || 0} / ${fb.thumbs_down || 0}</div><div class="kpi-label">Phản hồi 👍 / 👎 (Hài lòng: ${sat})</div></div>` +
+        `<div class="kpi-card"><div class="kpi-val">${cnt.total_gaps || 0}</div><div class="kpi-label">Tổng ca lỗ hổng cần rà soát</div></div>` +
+        `<div class="kpi-card"><div class="kpi-val">${cnt.idk || 0}</div><div class="kpi-label">Câu bị IDK (thiếu dữ liệu)</div></div>` +
+        `<div class="kpi-card"><div class="kpi-val">${cnt.g2_trimmed || 0}</div><div class="kpi-label">Câu bị G2 cắt / bám nguồn thấp</div></div>`;
+
+      const tbody = $("gaps-tbody");
+      if (!data.gaps.length) {
+        tbody.innerHTML = `<tr><td colspan="4" style="text-align:center;color:var(--text-muted);padding:18px;">Chưa ghi nhận lỗ hổng tri thức hoặc phản hồi tiêu cực nào.</td></tr>`;
+        return;
+      }
+      const tagMap = {
+        thumbs_down: '<span class="badge badge-blocked">👎 Phản hồi xấu</span>',
+        idk: '<span class="badge badge-amended">❓ IDK</span>',
+        g2_trimmed: '<span class="badge badge-s2">✂️ G2 cắt / thấp</span>',
+      };
+      tbody.innerHTML = data.gaps
+        .map((g) => {
+          const tags = (g.reasons || []).map((r) => tagMap[r] || esc(r)).join(" ");
+          const actionHtml = g.already_in_qa
+            ? `<span class="badge badge-active">✓ Đã có trong qa.jsonl</span>`
+            : `<button type="button" class="btn btn-primary btn-sm btn-promote-gap" data-tid="${esc(g.trace_id)}" data-q="${esc(g.question)}" data-intent="${esc(g.intent)}" data-idk="${(g.reasons || []).includes("idk") ? "1" : "0"}">➕ Đưa vào qa.jsonl</button>`;
+          return (
+            `<tr>` +
+            `<td style="white-space:nowrap;font-size:12px;">${esc(g.time)}</td>` +
+            `<td>${tags}${g.grounding_score != null ? `<div style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">G2: ${(g.grounding_score * 100).toFixed(0)}%</div>` : ""}</td>` +
+            `<td><strong>${esc(g.question)}</strong>` +
+            (g.comment ? `<div style="font-size:12.5px;color:var(--red);margin-top:4px;">💬 Góp ý: ${esc(g.comment)}</div>` : "") +
+            (g.answer ? `<div style="font-size:12px;color:var(--text-muted);margin-top:3px;">Trả lời: ${esc(g.answer.slice(0, 150))}${g.answer.length > 150 ? "…" : ""}</div>` : "") +
+            `</td>` +
+            `<td style="white-space:nowrap;">${actionHtml}</td>` +
+            `</tr>`
+          );
+        })
+        .join("");
+
+      tbody.querySelectorAll(".btn-promote-gap").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          try {
+            const res = await api("/api/admin/knowledge-gaps/promote", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                trace_id: btn.dataset.tid,
+                question: btn.dataset.q,
+                intent: btn.dataset.intent || "explain",
+                expect_idk: btn.dataset.idk === "1",
+              }),
+            });
+            toast(`Đã thêm câu hỏi (${res.item.id}) vào evals/data/qa.jsonl`);
+            loadAdminKnowledgeGaps();
+          } catch (err) {
+            toast(err.message, "err");
+            btn.disabled = false;
+          }
+        });
+      });
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  }
+
+  // Traces / Knowledge Gaps / Audit Subtabs
+  function switchHistorySubtab(which) {
+    $("traces-view").classList.toggle("hidden", which !== "traces");
+    $("gaps-view").classList.toggle("hidden", which !== "gaps");
+    $("audit-view").classList.toggle("hidden", which !== "audit");
+    $("subtab-traces").classList.toggle("btn-primary", which === "traces");
+    $("subtab-gaps").classList.toggle("btn-primary", which === "gaps");
+    $("subtab-audit").classList.toggle("btn-primary", which === "audit");
+    if (which === "traces") loadAdminTraces();
+    if (which === "gaps") loadAdminKnowledgeGaps();
+    if (which === "audit") loadAdminAudit();
+  }
+  $("subtab-traces").addEventListener("click", () => switchHistorySubtab("traces"));
+  $("subtab-gaps").addEventListener("click", () => switchHistorySubtab("gaps"));
+  $("subtab-audit").addEventListener("click", () => switchHistorySubtab("audit"));
   $("trace-search").addEventListener("input", loadAdminTraces);
   $("trace-path-filter").addEventListener("change", loadAdminTraces);
+
+  // Citation Preview Modal controls
+  $("btn-close-cp").addEventListener("click", () => $("modal-cite-preview").classList.add("hidden"));
+  $("btn-cp-prev").addEventListener("click", () => {
+    if (previewState.docId && previewState.page > 1) {
+      openCitationPreview(previewState.docId, previewState.page - 1, previewState.query, previewState.answer);
+    }
+  });
+  $("btn-cp-next").addEventListener("click", () => {
+    if (previewState.docId && previewState.page < previewState.totalPages) {
+      openCitationPreview(previewState.docId, previewState.page + 1, previewState.query, previewState.answer);
+    }
+  });
+
+  // Manual Orphaned Session Cleanup button in Admin Guardrails tab
+  if ($("btn-cleanup-sessions")) {
+    $("btn-cleanup-sessions").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/admin/sessions/cleanup", { method: "POST" });
+        toast(`Đã dọn ${res.cleaned_sessions} phiên hết hạn (${res.cleaned_docs} tệp cá nhân) · Còn ${res.remaining_active_sessions} phiên hoạt động.`);
+        loadAdminGuardrails();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+  }
 
   // Evals Run & Add QA
   $("btn-run-eval").addEventListener("click", async () => {

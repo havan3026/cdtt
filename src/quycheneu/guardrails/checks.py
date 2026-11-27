@@ -21,6 +21,32 @@ _CITATION = re.compile(r"\[\d+(?:,\s*\d+)*\]")
 IDK = "I don't know based on your documents."
 POLICIES = ("trim", "abstain", "adaptive")
 
+_ABSTENTION_CUES = (
+    "i don't know",
+    "don't know based on",
+    "không thể xác định",
+    "không tìm thấy thông tin",
+    "chưa tìm thấy thông tin",
+    "không có thông tin",
+    "không có quy định cụ thể",
+    "không đề cập",
+    "không đủ căn cứ",
+    "chưa đủ căn cứ",
+    "không biết",
+)
+_SELF_REF_CHATBOT_RE = re.compile(
+    r"(?:liên\s+hệ|hỏi|gặp|nhắn)\s+(?:trực\s+tiếp\s+)?(?:với\s+)?trợ\s+lý\s+học\s+vụ",
+    re.IGNORECASE,
+)
+
+
+def is_abstention_text(text: str) -> bool:
+    """True when the model explicitly abstained (in English or Vietnamese)."""
+    low = (text or "").strip().lower()
+    if not low:
+        return True
+    return any(p in low for p in _ABSTENTION_CUES)
+
 
 def check_input(question: str, engine: DecisionEngine) -> GuardVerdict:
     d = engine.is_injection(question)
@@ -79,20 +105,29 @@ def ground_answer(answer: str, chunks: list[Chunk], grounder: Grounder, *, polic
     """
     if policy not in POLICIES:
         raise ValueError(f"policy must be one of {POLICIES}")
-    if answer.strip() == IDK or not answer.strip():
-        return GroundingResult(answer, GuardVerdict("grounding", True, 1.0, "abstained"), 0, 0)
+    if answer.strip() == IDK or not answer.strip() or is_abstention_text(answer):
+        return GroundingResult(IDK, GuardVerdict("grounding", True, 1.0, "abstained"), 0, 0)
     sentences = split_answer(answer)
     claims = [_CITATION.sub("", s).strip() for s in sentences]
     checkable = [i for i, c in enumerate(claims) if len(c) > 3]
     if not checkable:
         return GroundingResult(answer, GuardVerdict("grounding", False, 0.0, "empty answer"), 0, 0)
     decisions = grounder.check([claims[i] for i in checkable], [c.text for c in chunks])
-    supported = {i for i, d in zip(checkable, decisions) if d.label == "yes"}
+    supported = {
+        i
+        for i, d in zip(checkable, decisions)
+        if d.label == "yes" and not _SELF_REF_CHATBOT_RE.search(claims[i])
+    }
     score = len(supported) / len(checkable)
     detail = f"{len(supported)}/{len(checkable)} sentences supported ({grounder.name})"
     if policy == "abstain" or (policy == "adaptive" and score >= threshold):
         return GroundingResult(answer, GuardVerdict("grounding", score >= threshold, score, detail),
                                len(checkable) if score >= threshold else 0, len(checkable))
+    # Reject severely hallucinated multi-sentence answers (e.g. 1/4 = 25% or 1/3 = 33% supported)
+    # rather than returning a stray fragment.
+    if len(checkable) >= 3 and score < 0.40:
+        detail += "; mostly unsupported (<40%)"
+        return GroundingResult("", GuardVerdict("grounding", False, score, detail), 0, len(checkable))
     kept = [s for i, s in enumerate(sentences) if i in supported]
     if len(kept) < len(checkable):
         detail += f"; dropped {len(checkable) - len(kept)} unsupported"

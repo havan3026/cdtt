@@ -7,9 +7,13 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import threading
 import time
+import unicodedata
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from quycheneu.storage.vectors import DEFAULT_EMBED_MODEL, VectorIndex, rrf_fuse
 from quycheneu.types import Chunk, Fact
 
 SCHEMA = """
@@ -42,7 +46,8 @@ CREATE TABLE IF NOT EXISTS chunks (
     doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
     page INTEGER NOT NULL,
     text TEXT NOT NULL,              -- PII-redacted for sensitive docs
-    topic TEXT                       -- nearest heading, e.g. "Deadlock"
+    topic TEXT,                      -- nearest heading, e.g. "Điều 18. Công nhận tốt nghiệp"
+    text_ascii TEXT                  -- diacritic-free Vietnamese text for accent-insensitive FTS5
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(text, content='chunks', content_rowid='id',
     tokenize='porter unicode61');
@@ -52,6 +57,13 @@ END;
 CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
     INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES ('delete', old.id, old.text);
 END;
+CREATE TABLE IF NOT EXISTS chunk_embeddings (
+    chunk_id INTEGER PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    dim INTEGER NOT NULL,
+    vec BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chunk_embeddings_model ON chunk_embeddings(model);
 CREATE TABLE IF NOT EXISTS facts (
     id INTEGER PRIMARY KEY,
     doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
@@ -69,8 +81,23 @@ CREATE TABLE IF NOT EXISTS traces (
     latency_ms REAL NOT NULL,
     llm_calls INTEGER NOT NULL,
     llm_tokens INTEGER NOT NULL,
-    steps TEXT NOT NULL              -- JSON list of {name, detail, ms}, PII-redacted
+    steps TEXT NOT NULL,             -- JSON list of {name, detail, ms}, PII-redacted
+    answer TEXT NOT NULL DEFAULT '',
+    grounding_score REAL,
+    is_idk INTEGER NOT NULL DEFAULT 0,
+    g2_trimmed INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS feedback (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
+    rating INTEGER NOT NULL,         -- +1 (thumbs up) | -1 (thumbs down)
+    comment TEXT NOT NULL DEFAULT '',
+    question TEXT NOT NULL DEFAULT '',
+    answer TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_trace ON feedback(trace_id);
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY,
     ts REAL NOT NULL,
@@ -91,7 +118,27 @@ CREATE TABLE IF NOT EXISTS memory_turns (
 CREATE INDEX IF NOT EXISTS idx_memory_session ON memory_turns(session_id, id);
 """
 
+_ASCII_FTS_SCHEMA = """
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts_ascii USING fts5(text_ascii, content='chunks', content_rowid='id',
+    tokenize='porter unicode61');
+CREATE TRIGGER IF NOT EXISTS chunks_ascii_ai AFTER INSERT ON chunks BEGIN
+    INSERT INTO chunks_fts_ascii(rowid, text_ascii) VALUES (new.id, COALESCE(new.text_ascii, new.text));
+END;
+CREATE TRIGGER IF NOT EXISTS chunks_ascii_ad AFTER DELETE ON chunks BEGIN
+    INSERT INTO chunks_fts_ascii(chunks_fts_ascii, rowid, text_ascii)
+    VALUES ('delete', old.id, COALESCE(old.text_ascii, old.text));
+END;
+"""
+
 _WORD = re.compile(r"\w+")
+_VI_DIACRITIC_RE = re.compile(
+    r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]",
+    re.IGNORECASE,
+)
+_CONTINUATION_START_RE = re.compile(
+    r"^(?:[a-zđ]\)|[-*•+]|\(\d+\)|\d+\.\s|TT:\s*\d+|STT:\s*\d+)",
+    re.IGNORECASE,
+)
 STOPWORDS = frozenset({
     "a", "an", "the", "of", "to", "in", "on", "for", "and", "or", "is", "are", "was", "were", "be",
     "been", "my", "me", "i", "you", "your", "what", "which", "who", "whom", "when", "where", "why",
@@ -101,7 +148,45 @@ STOPWORDS = frozenset({
     "là", "của", "và", "có", "các", "những", "một", "cho", "được", "trong", "khi",
     "nào", "gì", "thế", "bao", "nhiêu", "không", "tôi", "bạn", "thì",
     "em", "mình", "tớ", "muốn", "biết", "vậy", "nhỉ", "nhé", "ơi", "ạ", "còn", "sao",
+    "huhu", "hic", "dạ", "vâng",
 })
+
+
+def strip_accents(text: str) -> str:
+    """Fold Vietnamese diacritics (`đ`→`d`, combining marks removed) for accent-insensitive search."""
+    text = text.replace("đ", "d").replace("Đ", "D")
+    return "".join(ch for ch in unicodedata.normalize("NFKD", text) if not unicodedata.combining(ch))
+
+
+def has_vietnamese_diacritics(text: str) -> bool:
+    """True when `text` contains at least one Vietnamese diacritical character."""
+    return bool(_VI_DIACRITIC_RE.search(text))
+
+
+# Unambiguously unaccented Vietnamese words (never valid tone-level Vietnamese words without diacritics,
+# and not English words). Used to detect mixed/half-accented student queries such as "điều kien hoc bong"
+# or "bi tai nan không di thi duoc".
+_UNACCENTED_VI_MARKERS = frozenset({
+    "khong", "duoc", "dieu", "kien", "nghiep", "xep", "loai", "diem", "luyen",
+    "hoc", "bong", "khuyen", "khich", "truong", "nhieu", "phai", "luu", "nghi",
+    "hoan", "chuyen", "nganh", "quyet", "dinh", "tot", "gioi", "xuat", "ngoai",
+    "ngu", "quoc", "tuc", "huong", "toan", "lieu", "vien", "tich", "luy", "muon",
+    "biet", "muc", "khoan", "luat", "thuoc", "thang", "tuan", "giang", "thuc",
+    "hanh", "luan", "chinh", "tuong", "duong", "hieu", "hoac", "nhung", "duoi",
+    "tren", "truoc", "nhap", "tuyen", "vuot", "buoc", "mien", "giam", "thoi",
+    "giay", "benh", "quyen", "thieu", "chuong", "khac", "nhat",
+})
+
+
+def is_diacritic_sparse(text: str) -> bool:
+    """True when `text` lacks Vietnamese diacritics or mixes accented and unaccented Vietnamese words."""
+    if not has_vietnamese_diacritics(text):
+        return True
+    words = [w.lower() for w in _WORD.findall(text)]
+    return any(w in _UNACCENTED_VI_MARKERS for w in words)
+
+
+STOPWORDS_ASCII = frozenset(strip_accents(w) for w in STOPWORDS)
 
 
 def tokens(text: str) -> list[str]:
@@ -115,26 +200,84 @@ def content_tokens(text: str) -> list[str]:
         toks.append(m.group(0).lower())
     return toks
 
+
+def content_tokens_ascii(text: str) -> list[str]:
+    asc = strip_accents(text)
+    toks = [w for w in tokens(asc) if w not in STOPWORDS_ASCII and len(w) > 1]
+    for m in re.finditer(r"(?<!\w)[A-F](?!\w)", asc):
+        toks.append(m.group(0).lower())
+    return toks
+
+
 class Database:
-    def __init__(self, path: Path | str):
+    def __init__(
+        self,
+        path: Path | str,
+        *,
+        hybrid_search: str = "auto",
+        embed_model: str = DEFAULT_EMBED_MODEL,
+        embedder: Callable[[Sequence[str], bool], Sequence[Sequence[float]]] | None = None,
+    ):
         self.path = str(path)
-        if self.path != ":memory:":
+        self._is_memory = self.path == ":memory:"
+        if not self._is_memory:
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.path, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA foreign_keys = ON")
-        self.conn.executescript(SCHEMA)
-        self._migrate()
+        self._write_lock = threading.RLock()
+        self._conn_lock = threading.Lock()
+        self._local = threading.local()
+        self._all_conns: list[sqlite3.Connection] = []
+        self._mem_conn: sqlite3.Connection | None = None
+
+        init_conn = self._open_connection()
+        if self._is_memory:
+            self._mem_conn = init_conn
+        else:
+            self._local.conn = init_conn
+        with self._write_lock:
+            init_conn.executescript(SCHEMA)
+            self._migrate()
+        self.hybrid_search = (hybrid_search or "auto").strip().lower()
+        self.vector_index = VectorIndex(self, model=embed_model, embedder=embedder)
+
+    def _open_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, check_same_thread=False, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        if not self._is_memory:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+        with self._conn_lock:
+            self._all_conns.append(conn)
+        return conn
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        """Per-thread SQLite connection (WAL mode allows concurrent reads without blocking on LLM calls)."""
+        if self._is_memory:
+            assert self._mem_conn is not None
+            return self._mem_conn
+        c = getattr(self._local, "conn", None)
+        if c is None:
+            c = self._open_connection()
+            self._local.conn = c
+        return c
 
     def close(self) -> None:
-        """Close the underlying SQLite connection cleanly (important on Windows to avoid WinError 32)."""
-        try:
-            self.conn.close()
-        except Exception:
-            pass
+        """Close all thread-local SQLite connections cleanly (important on Windows to avoid WinError 32)."""
+        with self._conn_lock:
+            conns = list(self._all_conns)
+            self._all_conns.clear()
+        self._local = threading.local()
+        self._mem_conn = None
+        for c in conns:
+            try:
+                c.close()
+            except Exception:
+                pass
 
     def _migrate(self) -> None:
-        """Add columns introduced after a database was created (older ~/.quycheneu libraries)."""
+        """Add columns/indexes introduced after a database was created (older `.quycheneu` libraries)."""
         migrations = [
             ("documents", "semester", "INTEGER"),
             ("documents", "session_id", "TEXT"),
@@ -149,11 +292,35 @@ class Database:
             ("documents", "relation_type", "TEXT"),
             ("documents", "related_doc", "TEXT"),
             ("chunks", "topic", "TEXT"),
+            ("chunks", "text_ascii", "TEXT"),
+            ("traces", "answer", "TEXT NOT NULL DEFAULT ''"),
+            ("traces", "grounding_score", "REAL"),
+            ("traces", "is_idk", "INTEGER NOT NULL DEFAULT 0"),
+            ("traces", "g2_trimmed", "INTEGER NOT NULL DEFAULT 0"),
         ]
         for table, column, decl in migrations:
             cols = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
             if column not in cols:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+
+        # Ensure diacritic-free FTS5 index exists and backfill any pre-existing rows cleanly.
+        missing_ascii = self.conn.execute(
+            "SELECT id, text FROM chunks WHERE text_ascii IS NULL"
+        ).fetchall()
+        if missing_ascii:
+            self.conn.executemany(
+                "UPDATE chunks SET text_ascii = ? WHERE id = ?",
+                [(strip_accents(r["text"]), r["id"]) for r in missing_ascii],
+            )
+        has_ascii_fts = bool(
+            self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks_fts_ascii'"
+            ).fetchone()
+        )
+        self.conn.executescript(_ASCII_FTS_SCHEMA)
+        if not has_ascii_fts or missing_ascii:
+            self.conn.execute("INSERT INTO chunks_fts_ascii(chunks_fts_ascii) VALUES ('rebuild')")
+
         # Backfill version metadata for existing documents if not populated yet
         unversioned = self.conn.execute(
             "SELECT id, title FROM documents WHERE doc_number IS NULL AND kind = 'library'"
@@ -200,18 +367,19 @@ class Database:
             validity_status = vm.validity_status
             relation_type = relation_type or vm.relation_type
             related_doc = related_doc or vm.related_doc
-        cur = self.conn.execute(
-            "INSERT INTO documents (title, path, sha256, kind, doc_type, course, semester, sensitive, "
-            "vault_file, session_id, active, doc_number, issued_date, effective_date, audience, "
-            "cohort_from, cohort_to, validity_status, relation_type, related_doc, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (title, path, sha256, kind, doc_type, course, semester, int(sensitive),
-             vault_file, session_id if kind == "personal" else None,
-             doc_number, issued_date, effective_date, audience or "Đại học chính quy",
-             cohort_from, cohort_to, validity_status, relation_type, related_doc, time.time()),
-        )
-        self.conn.commit()
-        return int(cur.lastrowid)
+        with self._write_lock:
+            cur = self.conn.execute(
+                "INSERT INTO documents (title, path, sha256, kind, doc_type, course, semester, sensitive, "
+                "vault_file, session_id, active, doc_number, issued_date, effective_date, audience, "
+                "cohort_from, cohort_to, validity_status, relation_type, related_doc, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (title, path, sha256, kind, doc_type, course, semester, int(sensitive),
+                 vault_file, session_id if kind == "personal" else None,
+                 doc_number, issued_date, effective_date, audience or "Đại học chính quy",
+                 cohort_from, cohort_to, validity_status, relation_type, related_doc, time.time()),
+            )
+            self.conn.commit()
+            return int(cur.lastrowid)
 
     def list_documents(self, *, session_id: str | None = None,
                        include_inactive: bool = False) -> list[sqlite3.Row]:
@@ -226,26 +394,27 @@ class Database:
         """Deactivate all personal documents uploaded during `session_id` and purge their indexed chunks/facts."""
         if not session_id:
             return 0
-        rows = self.conn.execute(
-            "SELECT id, title, vault_file FROM documents WHERE session_id = ? AND kind = 'personal' AND active = 1",
-            (session_id,),
-        ).fetchall()
-        if not rows:
-            return 0
-        for r in rows:
-            doc_id = r["id"]
-            self.conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
-            self.conn.execute("DELETE FROM facts WHERE doc_id = ?", (doc_id,))
-            if vault is not None and r["vault_file"]:
-                try:
-                    (vault.dir / r["vault_file"]).unlink(missing_ok=True)
-                except Exception:
-                    pass
-            self.conn.execute(
-                "UPDATE documents SET active = 0, vault_file = NULL, sha256 = sha256 || '#inactive#' || id WHERE id = ?",
-                (doc_id,),
-            )
-        self.conn.commit()
+        with self._write_lock:
+            rows = self.conn.execute(
+                "SELECT id, title, vault_file FROM documents WHERE session_id = ? AND kind = 'personal' AND active = 1",
+                (session_id,),
+            ).fetchall()
+            if not rows:
+                return 0
+            for r in rows:
+                doc_id = r["id"]
+                self.conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
+                self.conn.execute("DELETE FROM facts WHERE doc_id = ?", (doc_id,))
+                if vault is not None and r["vault_file"]:
+                    try:
+                        (vault.dir / r["vault_file"]).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                self.conn.execute(
+                    "UPDATE documents SET active = 0, vault_file = NULL, sha256 = sha256 || '#inactive#' || id WHERE id = ?",
+                    (doc_id,),
+                )
+            self.conn.commit()
         self.audit("session_end", f"deactivated {len(rows)} personal document(s) for session={session_id}")
         return len(rows)
 
@@ -253,8 +422,9 @@ class Database:
         return self.conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
 
     def delete_document(self, doc_id: int) -> None:
-        self.conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
-        self.conn.commit()
+        with self._write_lock:
+            self.conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+            self.conn.commit()
 
     def update_document_metadata(
         self,
@@ -270,35 +440,178 @@ class Database:
         relation_type: str = "",
         related_doc: str = "",
     ) -> None:
-        self.conn.execute(
-            "UPDATE documents SET doc_number = ?, issued_date = ?, effective_date = ?, audience = ?, "
-            "cohort_from = ?, cohort_to = ?, validity_status = ?, relation_type = ?, related_doc = ? "
-            "WHERE id = ?",
-            (doc_number, issued_date, effective_date, audience,
-             cohort_from, cohort_to, validity_status, relation_type, related_doc, doc_id),
-        )
-        self.conn.commit()
+        with self._write_lock:
+            self.conn.execute(
+                "UPDATE documents SET doc_number = ?, issued_date = ?, effective_date = ?, audience = ?, "
+                "cohort_from = ?, cohort_to = ?, validity_status = ?, relation_type = ?, related_doc = ? "
+                "WHERE id = ?",
+                (doc_number, issued_date, effective_date, audience,
+                 cohort_from, cohort_to, validity_status, relation_type, related_doc, doc_id),
+            )
+            self.conn.commit()
 
     # ---- chunks + search -------------------------------------------------------------
     def add_chunks(self, doc_id: int, chunks: list[tuple]) -> None:
         """chunks: (page, text) or (page, text, topic)."""
-        self.conn.executemany(
-            "INSERT INTO chunks (doc_id, page, text, topic) VALUES (?, ?, ?, ?)",
-            [(doc_id, c[0], c[1], c[2] if len(c) > 2 else None) for c in chunks],
+        with self._write_lock:
+            self.conn.executemany(
+                "INSERT INTO chunks (doc_id, page, text, topic, text_ascii) VALUES (?, ?, ?, ?, ?)",
+                [(doc_id, c[0], c[1], c[2] if len(c) > 2 else None, strip_accents(c[1])) for c in chunks],
+            )
+            self.conn.commit()
+
+    def build_vector_index(self, *, batch_size: int = 32, session_id: str | None = None) -> int:
+        """Encode missing active chunks into `chunk_embeddings` for Hybrid Search."""
+        return self.vector_index.ensure_indexed(batch_size=batch_size, session_id=session_id)
+
+    def _should_use_vectors(self) -> bool:
+        if self.hybrid_search in ("off", "0", "false", "no"):
+            return False
+        if not self.vector_index.is_available():
+            return False
+        if self.hybrid_search in ("on", "1", "true", "yes"):
+            self.vector_index.ensure_indexed()
+            return self.vector_index.indexed_count() > 0
+        # "auto": activate zero-overhead whenever an injected embedder is present or vectors are built
+        if self.vector_index._embedder is not None:
+            self.vector_index.ensure_indexed()
+            return self.vector_index.indexed_count() > 0
+        return self.vector_index.indexed_count() > 0
+
+    def _expand_continuation_text(self, r: sqlite3.Row, *, max_total_chars: int = 1450) -> tuple[str, int | None]:
+        """Expand chunk `r` with its adjacent chunk when `r` ends on a colon/semicolon lead-in,
+        or when the immediately following same-page chunk is a short orphan effective-date clause
+        (e.g., 'Điều 2. Quyết định này có hiệu lực kể từ ngày ...').
+        """
+        base_text = r["text"].rstrip()
+        if not base_text:
+            return r["text"], None
+        ends_colon = base_text.endswith(":")
+        ends_semi = base_text.endswith(";")
+
+        nxt = self.conn.execute(
+            "SELECT id, page, text FROM chunks WHERE doc_id = ? AND id > ? AND page <= ? ORDER BY id LIMIT 1",
+            (r["doc_id"], r["id"], r["page"] + 1),
+        ).fetchone()
+        if nxt is None:
+            return r["text"], None
+
+        nxt_text = nxt["text"].strip()
+        if not nxt_text:
+            return r["text"], None
+
+        is_orphan_effective_clause = (
+            nxt["page"] == r["page"]
+            and len(nxt_text) <= 220
+            and "hiệu lực" in nxt_text.lower()
+            and len(base_text) + len(nxt_text) + 2 <= max_total_chars
         )
-        self.conn.commit()
+        if not (ends_colon or ends_semi or is_orphan_effective_clause):
+            return r["text"], None
+
+        # Strip duplicated overlap lead-in paragraph if chunker carried it into `nxt`
+        base_lines = [ln.strip() for ln in base_text.splitlines() if ln.strip()]
+        nxt_paras = [p.strip() for p in re.split(r"\n\s*\n", nxt_text) if p.strip()]
+        while nxt_paras and base_lines and nxt_paras[0] in base_lines[-3:]:
+            nxt_paras.pop(0)
+        if not nxt_paras:
+            return r["text"], None
+
+        tail_body = "\n\n".join(nxt_paras)
+        # For `;` endings, merge only if the adjacent chunk continues an enumeration/clause list
+        if ends_semi and not ends_colon and not _CONTINUATION_START_RE.match(tail_body):
+            return r["text"], None
+
+        budget = max_total_chars - len(base_text) - 2
+        if budget < 80:
+            return r["text"], None
+        if len(tail_body) > budget:
+            # Trim cleanly on paragraph or sentence boundary
+            kept_p: list[str] = []
+            used = 0
+            for p in nxt_paras:
+                if used + len(p) + (2 if kept_p else 0) > budget:
+                    break
+                kept_p.append(p)
+                used += len(p) + (2 if len(kept_p) > 1 else 0)
+            if kept_p:
+                tail_body = "\n\n".join(kept_p)
+            else:
+                cut = max(tail_body.rfind(". ", 0, budget), tail_body.rfind("; ", 0, budget), tail_body.rfind(" ", 0, budget))
+                tail_body = tail_body[: cut + 1 if cut > 40 else budget].strip()
+        if not tail_body:
+            return r["text"], None
+        return f"{base_text}\n\n{tail_body}", int(nxt["id"])
+
+    def has_personal_docs(self, session_id: str | None = None) -> bool:
+        """Fast O(1) check whether any active personal document exists for `session_id`."""
+        row = self.conn.execute(
+            "SELECT 1 FROM documents WHERE active = 1 AND kind = 'personal' "
+            "AND (session_id IS NULL OR session_id = ?) LIMIT 1",
+            (session_id or "",),
+        ).fetchone()
+        return row is not None
+
+    @staticmethod
+    def _focus_long_fts_query(query: str) -> str:
+        """For long multi-sentence student posts (>= 32 words), strip social greetings/closings
+        and focus FTS terms on the topic opener + interrogative/core sentences so BM25 doesn't
+        get diluted by 100+ background filler words (0 extra LLM calls, < 0.5 ms).
+        """
+        words = tokens(query)
+        if len(words) < 32:
+            return query
+        cleaned = re.sub(
+            r"(?i)^\s*(?:(?:em|mình|tôi)?\s*(?:xin\s+)?(?:chào|hi|hello)\s+(?:thầy|cô|các\s+bạn|các\s+anh\s+chị|mọi\s+người)[^.!?\n]*[.!?\n]?\s*)+",
+            "",
+            query,
+        )
+        cleaned = re.sub(
+            r"(?i)(?:rất\s+mong\s+nhận\s+được[^.!?\n]*|mong\s+thầy\s+cô[^.!?\n]*|em\s+cảm\s+ơn[^.!?\n]*|"
+            r"cảm\s+ơn\s+(?:thầy|cô|anh|chị|mọi\s+người|các\s+bạn)[^.!?\n]*|đã\s+chia\s+sẻ\s+bài\s+viết|"
+            r"\(\s*như\s+ảnh[^)]*\)|như\s+ảnh(?:\s+ạ)?|anh/chị/bạn\s+nào\s+từng\s+rơi\s+vào[^.!?\n]*)[.!?\n]*",
+            " ",
+            cleaned,
+        )
+        cleaned = re.sub(r"\s+", " ", cleaned).strip() or query
+        if len(tokens(cleaned)) <= 45:
+            return cleaned
+        # Split into sentences and keep the topic-setting opener + question/core sentences
+        sents = [s.strip() for s in re.split(r"(?<=[.?!])\s+|\n+", cleaned) if len(s.strip()) >= 8]
+        if len(sents) <= 2:
+            return cleaned
+        q_cue = re.compile(
+            r"\?|\b(?:hỏi|thắc mắc|liên hệ|vi phạm|cảnh cáo|gia hạn|thủ tục|điều kiện|tối thiểu|tối đa|"
+            r"chuyển điểm|chuyển ngành|bảo lưu|nghỉ học|tiếp tục học|trở lại học|tốt nghiệp|chuẩn đầu ra|"
+            r"chứng chỉ|lệ phí|học phí|mở lớp|hết hạn|còn hiệu lực|có được|được không|phải làm|như thế nào|"
+            r"bao lâu|bao nhiêu|ở đâu|ai|thầy cô nào)\b",
+            re.IGNORECASE,
+        )
+        picked: list[str] = []
+        for idx, s in enumerate(sents):
+            if idx == 0 or q_cue.search(s):
+                picked.append(s)
+        return " ".join(picked) if picked else cleaned
 
     def search(self, query: str, k: int = 5, *, course: str | None = None, kind: str | None = None,
                doc_title: str | None = None, semester: int | None = None,
                topic: str | None = None, session_id: str | None = None,
                cohort: int | None = None) -> list[Chunk]:
-        """BM25 full-text search with metadata filters, session isolation, and version/cohort prioritization."""
+        """Hybrid search (Accented FTS5 + Diacritic-Free FTS5 + Dense Multilingual Vectors via RRF)
+        with metadata filters, session isolation, version/cohort prioritization, and continuation expansion.
+        """
         from quycheneu.decision.text import normalize_student_query
         from quycheneu.versioning import detect_cohorts, detect_explicit_doc_or_year
 
         query = normalize_student_query(query)
-        terms = content_tokens(query)
-        if not terms:
+        has_diac = not is_diacritic_sparse(query)
+        fts_query = self._focus_long_fts_query(query)
+        terms = content_tokens(fts_query)
+        terms_ascii = content_tokens_ascii(fts_query)
+        if not terms and not terms_ascii:
+            terms = content_tokens(query)
+            terms_ascii = content_tokens_ascii(query)
+        if not terms and not terms_ascii:
             return []
         cohorts = [cohort] if cohort is not None else detect_cohorts(query)
         target_cohort = cohorts[0] if len(cohorts) == 1 else None
@@ -310,16 +623,26 @@ class Database:
             stripped = [t for t in terms if not re.fullmatch(r"k?\d{2}", t) and t != "khóa"]
             if stripped:
                 terms = stripped
+            stripped_asc = [t for t in terms_ascii if not re.fullmatch(r"k?\d{2}", t) and t != "khoa"]
+            if stripped_asc:
+                terms_ascii = stripped_asc
 
         parts = [f'"{t}"' for t in dict.fromkeys(terms)]
+        parts_ascii = [f'"{t}"' for t in dict.fromkeys(terms_ascii)]
         # Vietnamese words are made of several syllables ("tín chỉ", "học phần"): adjacent syllable pairs
         # are added as phrase terms so that BM25 prefers chunks that contain the whole word/phrase.
-        words = tokens(query)
+        words = tokens(fts_query)
         for a, b in zip(words, words[1:]):
             if len(a) > 1 and len(b) > 1 and a not in STOPWORDS and b not in STOPWORDS:
                 parts.append(f'"{a} {b}"')
+        words_asc = tokens(strip_accents(fts_query))
+        for a, b in zip(words_asc, words_asc[1:]):
+            if len(a) > 1 and len(b) > 1 and a not in STOPWORDS_ASCII and b not in STOPWORDS_ASCII:
+                parts_ascii.append(f'"{a} {b}"')
+
         # Vietnamese academic synonym expansion (bridges informal student phrasing <-> formal regulation wording)
         q_lower = query.lower()
+        q_ascii_lower = strip_accents(q_lower)
         synonym_rules: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             (("xếp loại tốt nghiệp", "bằng giỏi", "bằng xuất sắc", "bằng khá", "bằng trung bình", "loại bằng"),
              ('"hạng tốt nghiệp"', '"xếp loại tốt nghiệp"', '"điểm trung bình"', '"xuất sắc"')),
@@ -339,8 +662,20 @@ class Database:
               "2 ngành", "hai ngành", "học 2 ngành", "học hai ngành", "chương trình thứ 2",
               "văn bằng 2", "văn bằng thứ hai", "bằng thứ 2"),
              ('"học cùng lúc hai chương trình"', '"chương trình thứ hai"', '"văn bằng 2"')),
-            (("nghỉ tạm", "tạm nghỉ", "tạm dừng học", "bảo lưu"),
-             ('"nghỉ học tạm thời"', '"bảo lưu kết quả"')),
+            (("nghỉ tạm", "tạm nghỉ", "tạm dừng học", "bảo lưu",
+              "nghỉ 1 năm", "nghỉ một năm", "nghỉ 1 kỳ", "nghỉ một kỳ", "nghỉ học 1", "nghỉ học một", "xin nghỉ dài"),
+             ('"nghỉ học tạm thời"', '"tạm dừng học tập theo yêu cầu"', '"bảo lưu kết quả đã học"',
+              '"từ 01 học kỳ chính trở lên"', '"bảo lưu kết quả"')),
+            (("đẻ con", "đi đẻ", "sinh con", "mang thai", "có bầu", "bầu bí", "thai sản", "nghỉ đẻ", "nghỉ sinh"),
+             ('"bị ốm, thai sản hoặc tai nạn"', '"thai sản"', '"nghỉ học tạm thời"',
+              '"tạm dừng học tập theo yêu cầu"', '"bảo lưu kết quả đã học"', '"từ 01 học kỳ chính trở lên"')),
+            (("đi nghĩa vụ", "nhập ngũ", "nghĩa vụ quân sự", "lực lượng vũ trang"),
+             ('"lực lượng vũ trang"', '"nghỉ học tạm thời"', '"tạm dừng học tập theo yêu cầu"',
+              '"bảo lưu kết quả đã học"', '"từ 01 học kỳ chính trở lên"')),
+            (("nằm viện", "nhập viện", "điều trị dài ngày", "điều trị thời gian dài",
+              "không đi học được", "không thể đi học", "ốm nặng", "bệnh nặng"),
+             ('"bị ốm, thai sản hoặc tai nạn"', '"nghỉ học tạm thời"', '"tạm dừng học tập theo yêu cầu"',
+              '"bảo lưu kết quả đã học"', '"điều trị thời gian dài"', '"cơ sở khám bệnh, chữa bệnh"')),
             (("chuyển trường",),
              ('"chuyển trường (chuyển đến)"', '"chuyển trường (chuyển đi)"', '"phòng 211"')),
             (("chuyển ngành",),
@@ -350,12 +685,20 @@ class Database:
             (("đổi chứng chỉ tiếng anh", "quy đổi chứng chỉ tiếng anh", "chuyển đổi chứng chỉ tiếng anh",
               "đổi chứng chỉ ngoại ngữ", "đổi tiếng anh"),
              ('"chuyển đổi tín chỉ các học phần tiếng anh"', '"công nhận kết quả học tập"', '"chuẩn đầu ra ngoại ngữ"')),
+            (("đổi chứng chỉ", "quy đổi chứng chỉ", "chuyển đổi chứng chỉ", "đổi điểm chứng chỉ"),
+             ('"chuyển đổi tín chỉ các học phần tiếng anh"', '"chuyển đổi tín chỉ học phần tin học đại cương"',
+              '"công nhận kết quả học tập"', '"chuyên viên phụ trách"')),
+            (("xác nhận bảng điểm", "cấp bảng điểm", "xin bảng điểm", "lấy bảng điểm", "in bảng điểm"),
+             ('"cấp bảng điểm tạm thời"', '"cấp bảng điểm cuối khóa"', '"bộ phận một cửa"',
+              '"cửa số 10"', '"onegate.neu.edu.vn"', '"phòng quản lý đào tạo"')),
             (("đầu ra tin học", "chứng chỉ tin học", "mos", "ic3"),
              ('"chuẩn đầu ra tin học"', '"tin học đại cương"')),
             (("phúc khảo", "xem lại điểm", "sai điểm", "nhầm điểm", "khiếu nại điểm"),
              ('"phúc khảo"', '"thắc mắc về điểm"', '"psc-uis"')),
-            (("thi bù", "vắng thi", "ốm không đi thi", "xin hoãn thi"),
-             ('"hoãn thi"', '"thi bổ sung"', '"kỳ thi phụ"')),
+            (("thi bù", "vắng thi", "ốm không đi thi", "xin hoãn thi",
+              "không đi thi được", "không thể đi thi", "không thi được", "không thể thi", "bỏ thi", "lỡ thi"),
+             ('"hoãn thi"', '"thi bổ sung"', '"vắng mặt trong buổi thi"', '"lý do chính đáng"',
+              '"thi bù"', '"giấy xác nhận của bệnh viện"', '"phòng 211"', '"điểm chưa hoàn thiện"')),
             (("học bổng", "hbkk", "hbkkht"),
              ('"học bổng khuyến khích học tập"', '"điều kiện xét cấp học bổng"',
               '"điểm rèn luyện từ loại khá"', '"15 tín chỉ"')),
@@ -363,78 +706,303 @@ class Database:
              ('"khóa luận tốt nghiệp"', '"thực tập tốt nghiệp"', '"chuyên đề thực tập"')),
             (("đổi tín chỉ", "chuyển tín chỉ", "bảo lưu điểm"),
              ('"công nhận kết quả học tập"', '"chuyển đổi tín chỉ"', '"miễn học"')),
+            (("quay trở lại học tập", "trở lại học tập", "tiếp tục học sau bảo lưu", "đơn xin tiếp tục học", "học lại sau bảo lưu"),
+             ('"tiếp nhận sinh viên nghỉ học tạm thời trở lại học tập"', '"trở lại học tập"', '"trở lại học tiếp"',
+              '"phòng 211"', '"ít nhất một tuần"')),
+            (("tín chỉ tối thiểu", "tín chỉ đăng ký tối thiểu", "khối lượng tối thiểu", "đăng ký tối thiểu"),
+             ('"khối lượng học tập tối thiểu"', '"tối thiểu 15 tín chỉ"', '"tối thiểu 12 tín chỉ"',
+              '"tối đa 25 tín chỉ"', '"tổ chức đăng ký học tập"', '"học kỳ chính"', '"học kỳ phụ"',
+              '"tổng số tín chỉ chưa tích lũy"', '"đăng ký khối lượng học tập"',
+              '"cảnh báo học tập nếu rơi vào"', '"cảnh báo học tập"')),
+            (("học ghép", "đăng ký học ghép", "học lớp riêng", "mở lớp riêng", "xin mở lớp"),
+             ('"đăng ký học"', '"học ghép"', '"daihocchinhquy.neu.edu.vn"',
+              '"nguyễn nghĩa hoàng"', '"phòng 211"', '"14h00-16h00"', '"quy mô tối thiểu để mở lớp"')),
+            (("lấy bằng", "nhận bằng", "cấp bằng", "chưa lấy bằng", "lấy bằng tốt nghiệp", "nhận bằng tốt nghiệp"),
+             ('"cấp bằng và bảng điểm cuối khóa"', '"nhận bằng và bảng điểm cuối khóa"',
+              '"phòng 210"', '"trần thị thanh hà"', '"mục tốt nghiệp"', '"01 tháng"')),
             (("đạo văn", "sao chép", "turnitin"),
              ('"liêm chính học thuật"', '"mức độ trùng lặp"')),
             (("liên lạc", "số máy", "tổng đài"),
              ('"liên hệ"', '"điện thoại"', '"email"')),
-            (("học phí",),
-             ('"học phí đại học chính quy"', '"18 triệu đồng"', '"25 triệu đồng"', '"lộ trình tăng học phí"')),
             (("điểm chữ", "thang điểm chữ", "quy đổi điểm", "bảng điểm chữ", "qua môn", "đạt môn"),
              ('"thang điểm chữ"', '"thang điểm 10"', '"thang điểm 4"', '"loại đạt"', '"điểm học phần"')),
         )
+
+        def _add_expansions(expansions: Sequence[str]) -> None:
+            parts.extend(expansions)
+            parts_ascii.extend(strip_accents(e) for e in expansions)
+
+        # Match against accent-preserving `q_lower` so polite particle 'ạ' ("được ạ") is NEVER stripped to 'a'!
         if (
-            re.search(r"\b(?:được|đạt|bị|điểm)\s+(?:a\+|b\+|c\+|d\+|[a-df])(?![\w+])", q_lower)
-            and not re.search(r"\b(?:khoản\s+\d|điều\s+\d|rèn luyện|tốt nghiệp)\b", q_lower)
+            re.search(r"\b(?:được|đạt|bị|điểm|duoc|dat|bi|diem)\s+(?:a\+|b\+|c\+|d\+|[a-df])(?![\w+])", q_lower)
+            and not re.search(r"\b(?:khoan\s+\d|dieu\s+\d|ren luyen|tot nghiep)\b", q_ascii_lower)
         ):
-            parts.extend(['"thang điểm chữ"', '"thang điểm 10"', '"thang điểm 4"', '"loại đạt"', '"điểm học phần"'])
-        if "xếp loại" in q_lower and "tốt nghiệp" in q_lower:
-            parts.extend(['"hạng tốt nghiệp"', '"điểm trung bình"', '"xuất sắc"'])
-        if "điều kiện" in q_lower and "tốt nghiệp" in q_lower:
-            parts.extend([
+            _add_expansions(['"thang điểm chữ"', '"thang điểm 10"', '"thang điểm 4"', '"loại đạt"', '"điểm học phần"'])
+        if "xep loai" in q_ascii_lower and "tot nghiep" in q_ascii_lower:
+            _add_expansions(['"hạng tốt nghiệp"', '"điểm trung bình"', '"xuất sắc"'])
+        if "dieu kien" in q_ascii_lower and "tot nghiep" in q_ascii_lower:
+            _add_expansions([
                 '"được xét và công nhận tốt nghiệp"', '"đủ các điều kiện sau"',
                 '"tích lũy đủ học phần"', '"chuẩn đầu ra ngoại ngữ"', '"giáo dục quốc phòng"',
             ])
-        if "tín chỉ" in q_lower and "học bổng" in q_lower:
-            parts.extend([
+        if "tin chi" in q_ascii_lower and "hoc bong" in q_ascii_lower:
+            _add_expansions([
                 '"tổng số tín chỉ"', '"15 tín chỉ"', '"12 tín chỉ"',
                 '"lớn hơn hoặc bằng 15 tín chỉ"', '"lớn hơn hoặc bằng 12 tín chỉ"',
                 '"đăng ký theo học"', '"năm thứ nhất"',
             ])
+        if "hoc phi" in q_ascii_lower:
+            is_tuition_portal_issue = any(
+                k in q_ascii_lower
+                for k in (
+                    "ebills", "nguoihoc", "psc", "uis", "web", "he thong", "quet ma", "thanh toan",
+                    "khac phuc", "hien thi", "bao no", "no hoc phi", "thua", "sai", "loi", "thi cuoi ky",
+                )
+            )
+            if is_tuition_portal_issue:
+                _add_expansions([
+                    '"thắc mắc về thông tin sinh viên trên hệ thống psc-uis"', '"thông tin sinh viên"',
+                    '"hệ thống psc-uis"', '"psc-uis"', '"tài khoản kiểm tra"', '"sử dụng email trường cấp"',
+                    '"phòng tài chính kế toán"', '"kiểm tra, đôn đốc sinh viên nộp học phí"',
+                    '"xác nhận sinh viên nợ học phí"', '"nghĩa vụ học phí"',
+                ])
+            else:
+                _add_expansions([
+                    '"học phí đại học chính quy"', '"18 triệu đồng"', '"25 triệu đồng"', '"lộ trình tăng học phí"',
+                ])
+        if "chuyen diem" in q_ascii_lower and any(
+            k in q_ascii_lower for k in ("tieng anh", "chung chi", "tin hoc", "chuyen nganh", "tuong duong", "het han", "le phi")
+        ):
+            _add_expansions([
+                '"công nhận kết quả học tập và chuyển đổi tín chỉ"', '"chuyển đổi tín chỉ"',
+                '"phải đảm bảo còn hiệu lực"', '"còn hiệu lực"',
+                '"nội dung tương đương ít nhất 75%"', '"chuẩn đầu ra phù hợp"',
+            ])
+            if "chuyen nganh" in q_ascii_lower or "tuong duong" in q_ascii_lower:
+                _add_expansions([
+                    '"điều kiện công nhận kết quả học tập"', '"nội dung tương đương"',
+                    '"khối lượng học tập bằng hoặc lớn hơn"', '"đạt điểm d"',
+                    '"chuyển trường đến, chuyển ngành"', '"phạm đức minh"',
+                ])
+            elif "tieng anh" in q_ascii_lower or "chung chi" in q_ascii_lower:
+                _add_expansions([
+                    '"chuyển đổi tín chỉ các học phần tiếng anh"', '"nghĩa vụ lệ phí bảo lưu"',
+                    '"trường hợp đặc biệt"',
+                ])
+        if (
+            any(k in q_ascii_lower for k in ("gia han", "qua han", "qua thoi han", "thoi gian toi da", "xoa ten"))
+            and any(k in q_ascii_lower for k in ("chuan dau ra", "chung chi", "tieng anh", "tot nghiep", "dao tao", "nganh 2", "chuong trinh thu hai"))
+        ):
+            _add_expansions([
+                '"thời gian học tập tối đa"', '"quá thời hạn tối đa đào tạo"', '"quá thời hạn tối đa"',
+                '"03 năm tính từ khi thôi học"', '"thời gian tối đa hoàn thành chương trình"',
+                '"6 năm"', '"buộc thôi học"', '"chương trình thứ hai"', '"chương trình thứ nhất"',
+                '"tốt nghiệp sớm hoặc muộn hơn so với 4 năm"',
+            ])
+        if (
+            "xet tot nghiep" in q_ascii_lower
+            and any(k in q_ascii_lower for k in ("chung chi", "chuan dau ra", "ielts", "toeic", "tham tra", "lien he", "thay co", "chuyen vien"))
+        ):
+            _add_expansions([
+                '"công nhận tốt nghiệp và cấp bằng tốt nghiệp"', '"được xét và công nhận tốt nghiệp"',
+                '"đủ các điều kiện sau"', '"mặc định xét tốt nghiệp"',
+                '"đạt chuẩn đầu ra ngoại ngữ"', '"tích lũy đủ học phần"',
+                '"hoàn thành nghĩa vụ học phí"', '"xét công nhận tốt nghiệp"',
+            ])
+            if any(k in q_ascii_lower for k in ("lien he", "thay co", "chuyen vien", "ai phu trach", "o dau")):
+                _add_expansions([
+                    '"chuẩn đầu ra tiếng anh"', '"nơi tiếp nhận và trả kết quả"',
+                    '"chuyên viên phụ trách"', '"thời điểm tiếp nhận"', '"đơn vị giải quyết"',
+                ])
+        if (
+            any(k in q_ascii_lower for k in ("tiep tuc hoc", "tro lai hoc"))
+            and any(k in q_ascii_lower for k in ("bao luu", "nghi hoc tam thoi", "dang ky tin chi", "don xin"))
+        ):
+            _add_expansions([
+                '"tiếp nhận sinh viên nghỉ học tạm thời trở lại học tập"', '"trở lại học tập"',
+                '"trở lại học tiếp"', '"ít nhất một tuần"', '"phòng 211"',
+            ])
+        is_exam_absence = (
+            any(k in q_ascii_lower for k in ("di thi", "du thi", "buoi thi", "ky thi", "bo thi", "vang thi", "hoan thi", "cuoi ky"))
+            and any(
+                k in q_ascii_lower
+                for k in (
+                    "tai nan", "xe tong", "dam xe", "gay chan", "gay tay", "om", "benh",
+                    "nhap vien", "cap cuu", "khong di thi", "khong the di thi", "khong thi",
+                    "vang", "hoan", "bat kha khang", "ly do", "thi bu",
+                )
+            )
+        )
+        if is_exam_absence:
+            _add_expansions([
+                '"hoãn thi"', '"thi bổ sung"', '"vắng mặt trong buổi thi"', '"lý do chính đáng"',
+                '"thi bù"', '"giấy xác nhận của bệnh viện"', '"phòng 211"', '"điểm chưa hoàn thiện"',
+            ])
+        elif (
+            (
+                any(k in q_ascii_lower for k in ("tai nan", "xe tong", "dam xe", "gay chan", "gay tay", "nam vien", "nhap vien", "dieu tri dai ngay", "om nang"))
+                or (
+                    any(k in q_ascii_lower for k in ("nghi hoc", "xin nghi", "duoc nghi", "tam dung", "bao luu"))
+                    and any(k in q_ascii_lower for k in ("suc khoe", "bi benh", "benh", "bi om", "om ", "phau thuat", "dieu tri", "tam ly", "tram cam", "ly do ca nhan", "gia dinh"))
+                )
+                or any(k in q_ascii_lower for k in ("xin nghi hoc", "duoc nghi hoc", "muon nghi hoc"))
+            )
+            and not any(
+                k in q_ascii_lower
+                for k in ("may buoi", "vai buoi", "chuyen can", "cam thi", "nghi han", "bo hoc han", "tuyen sinh", "trung tuyen", "thi sinh", "ky luat")
+            )
+        ):
+            _add_expansions([
+                '"bị ốm, thai sản hoặc tai nạn"', '"bị ốm"', '"nghỉ học tạm thời"',
+                '"tạm dừng học tập theo yêu cầu"', '"bảo lưu kết quả đã học"', '"bảo lưu"',
+                '"tạm thời"', '"điều trị thời gian dài"', '"điều trị"',
+                '"cơ sở khám bệnh, chữa bệnh"', '"khám bệnh"', '"chữa bệnh"', '"bộ y tế"',
+                '"từ 01 học kỳ chính trở lên"', '"học kỳ chính"',
+            ])
+        elif (
+            any(
+                k in q_ascii_lower
+                for k in (
+                    "cam thi", "dieu kien du thi", "dieu kien di thi", "dieu kien thi",
+                    "co duoc di thi", "co duoc du thi", "duoc di thi khong", "duoc du thi khong",
+                    "diem chuyen can", "diem giua ky", "diem giua ki", "diem qua trinh",
+                )
+            )
+            or (
+                any(k in q_ascii_lower for k in ("giua ky", "giua ki", "qua trinh", "chuyen can", "diem kem", "diem thap", "diem 0", "0 diem", "nghi nhieu"))
+                and any(k in q_ascii_lower for k in ("di thi", "du thi", "cuoi ky", "cuoi ki", "ket thuc hoc phan", "cam thi", "duoc thi"))
+            )
+        ):
+            _add_expansions([
+                '"được dự thi kết thúc học phần"', '"điểm chuyên cần đạt từ 5 điểm trở lên"',
+                '"đề cương chi tiết học phần"', '"điều kiện thi kết thúc học phần"',
+                '"thi kết thúc học phần"',
+                '"03 (ba) điểm thành phần"', '"điểm chuyên cần có trọng số 10%"',
+                '"điểm đánh giá quá trình có trọng số 40%"', '"điểm đánh giá bộ phận"',
+            ])
         for triggers, expansions in synonym_rules:
-            if any(tr in q_lower for tr in triggers):
-                parts.extend(expansions)
-        match = " OR ".join(dict.fromkeys(parts))
+            if any(tr in q_lower or strip_accents(tr) in q_ascii_lower for tr in triggers):
+                _add_expansions(expansions)
 
-        base_sql = (
+        match = " OR ".join(dict.fromkeys(parts))
+        match_ascii = " OR ".join(dict.fromkeys(parts_ascii))
+
+        filter_clauses = " AND d.active = 1 AND (d.session_id IS NULL OR d.session_id = ?)"
+        filter_params: list = [session_id or ""]
+        if course:
+            filter_clauses += " AND lower(d.course) = lower(?)"
+            filter_params.append(course)
+        if kind:
+            filter_clauses += " AND d.kind = ?"
+            filter_params.append(kind)
+        if doc_title:
+            filter_clauses += " AND lower(d.title) LIKE lower(?)"
+            filter_params.append(f"%{doc_title}%")
+        if semester is not None:
+            filter_clauses += " AND d.semester = ?"
+            filter_params.append(semester)
+        if topic:
+            filter_clauses += " AND lower(c.topic) LIKE lower(?)"
+            filter_params.append(f"%{topic}%")
+
+        select_cols = (
             "SELECT c.id, c.doc_id, c.page, c.text, c.topic, d.title, d.course, d.kind, "
             "d.doc_number, d.audience, d.validity_status, d.cohort_from, d.cohort_to, d.relation_type, d.related_doc, "
-            "d.effective_date, bm25(chunks_fts) AS rank "
-            "FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid JOIN documents d ON d.id = c.doc_id "
-            "WHERE chunks_fts MATCH ? AND d.active = 1 AND (d.session_id IS NULL OR d.session_id = ?)"
+            "d.effective_date"
         )
-        params: list = [match, session_id or ""]
-        if course:
-            base_sql += " AND lower(d.course) = lower(?)"
-            params.append(course)
-        if kind:
-            base_sql += " AND d.kind = ?"
-            params.append(kind)
-        if doc_title:
-            base_sql += " AND lower(d.title) LIKE lower(?)"
-            params.append(f"%{doc_title}%")
-        if semester is not None:
-            base_sql += " AND d.semester = ?"
-            params.append(semester)
-        if topic:
-            base_sql += " AND lower(c.topic) LIKE lower(?)"
-            params.append(f"%{topic}%")
 
-        rows: list[sqlite3.Row] = []
-        if target_cohort is not None:
-            # First query specifically inside documents whose cohort range covers target_cohort
-            cohort_sql = (
-                base_sql
-                + " AND d.cohort_from IS NOT NULL AND d.cohort_from <= ? AND d.cohort_to >= ?"
-                + " AND d.validity_status IN ('active', 'cohort_bound') ORDER BY rank LIMIT ?"
+        def _query_fts(fts_table: str, fts_match: str) -> list[sqlite3.Row]:
+            if not fts_match:
+                return []
+            base_sql = (
+                f"{select_cols}, bm25({fts_table}) AS rank "
+                f"FROM {fts_table} JOIN chunks c ON c.id = {fts_table}.rowid JOIN documents d ON d.id = c.doc_id "
+                f"WHERE {fts_table} MATCH ?{filter_clauses}"
             )
-            rows = list(self.conn.execute(cohort_sql, [*params, target_cohort, target_cohort, k * 2]).fetchall())
+            params = [fts_match, *filter_params]
+            out: list[sqlite3.Row] = []
+            if target_cohort is not None:
+                cohort_sql = (
+                    base_sql
+                    + " AND ((d.cohort_from IS NOT NULL AND d.cohort_from <= ? AND d.cohort_to >= ?"
+                    + " AND d.validity_status IN ('active', 'cohort_bound'))"
+                    + " OR (d.cohort_from IS NULL AND d.validity_status IN ('active', 'amended')))"
+                    + " ORDER BY rank LIMIT ?"
+                )
+                out = list(self.conn.execute(cohort_sql, [*params, target_cohort, target_cohort, max(k * 4, 20)]).fetchall())
+            if len(out) < k:
+                seen_ids = {r["id"] for r in out}
+                more = self.conn.execute(base_sql + " ORDER BY rank LIMIT ?", [*params, max(k * 6, 30)]).fetchall()
+                out.extend(r for r in more if r["id"] not in seen_ids)
+            return out
 
-        if len(rows) < k:
-            seen_ids = {r["id"] for r in rows}
-            more = self.conn.execute(base_sql + " ORDER BY rank LIMIT ?", [*params, max(k * 6, 30)]).fetchall()
-            rows.extend(r for r in more if r["id"] not in seen_ids)
+        fts_rows = _query_fts("chunks_fts", match) if has_diac else []
+        ascii_rows = _query_fts("chunks_fts_ascii", match_ascii)
+        if not has_diac and not ascii_rows:
+            fts_rows = _query_fts("chunks_fts", match)
+
+        row_map: dict[int, sqlite3.Row] = {}
+        bm25_by_id: dict[int, float] = {}
+        for r in fts_rows:
+            row_map[r["id"]] = r
+            bm25_by_id[r["id"]] = float(r["rank"])
+        for r in ascii_rows:
+            row_map.setdefault(r["id"], r)
+            if r["id"] not in bm25_by_id:
+                bm25_by_id[r["id"]] = float(r["rank"])
+
+        # Optional Dense Multilingual Vector Retrieval + RRF Fusion
+        dense_ids: list[int] = []
+        if self._should_use_vectors():
+            eligible_rows = self.conn.execute(
+                f"SELECT c.id FROM chunks c JOIN documents d ON d.id = c.doc_id WHERE 1=1{filter_clauses}",
+                filter_params,
+            ).fetchall()
+            eligible_ids = {int(er["id"]) for er in eligible_rows}
+            if eligible_ids:
+                dense_hits = self.vector_index.search(query, k=max(k * 6, 30), allowed_ids=eligible_ids)
+                dense_ids = [cid for cid, _ in dense_hits]
+                missing_ids = [cid for cid in dense_ids if cid not in row_map]
+                if missing_ids:
+                    placeholders = ",".join("?" for _ in missing_ids)
+                    extra_rows = self.conn.execute(
+                        f"{select_cols}, 0.0 AS rank FROM chunks c JOIN documents d ON d.id = c.doc_id "
+                        f"WHERE c.id IN ({placeholders})",
+                        missing_ids,
+                    ).fetchall()
+                    for er in extra_rows:
+                        row_map[er["id"]] = er
+                        bm25_by_id.setdefault(er["id"], 0.0)
+
+        rows = list(row_map.values())
         if not rows:
             return []
+
+        fts_ids = [r["id"] for r in fts_rows]
+        ascii_ids = [r["id"] for r in ascii_rows]
+        ranked_lists: list[list[int]] = []
+        weights: list[float] = []
+        if has_diac:
+            if fts_ids:
+                ranked_lists.append(fts_ids)
+                weights.append(1.0)
+            if ascii_ids:
+                ranked_lists.append(ascii_ids)
+                weights.append(0.35)
+            if dense_ids:
+                ranked_lists.append(dense_ids)
+                weights.append(0.85)
+        else:
+            if ascii_ids:
+                ranked_lists.append(ascii_ids)
+                weights.append(1.0)
+            if fts_ids:
+                ranked_lists.append(fts_ids)
+                weights.append(0.35)
+            if dense_ids:
+                ranked_lists.append(dense_ids)
+                weights.append(0.90)
+        rrf_scores = rrf_fuse(ranked_lists, weights, k_rrf=60)
 
         def _version_tier(r: sqlite3.Row) -> int:
             status = r["validity_status"] or "active"
@@ -455,7 +1023,9 @@ class Database:
                         # Prefer active over superseded within the same cohort range (e.g. K66 -> QĐ 712 over QĐ 368)
                         return 0 if status in ("active", "cohort_bound") else 2
                     return 4  # Mismatched cohort range (e.g. K54-60 doc when asking for K66, or K63+ doc when asking for K60)
-                return 1 if status == "active" else 2
+                # Cohort-agnostic active regulations & procedures (32 Quy trình học vụ, KH-474, QD_2081, AEP...)
+                # apply equally to all cohorts so they must share tier 0 instead of being buried behind general rules.
+                return 0 if status == "active" else (1 if status == "amended" else 2)
 
             # 3. Default (no cohort specified): prioritize currently active regulations over old cohort_bound / superseded
             if status == "active":
@@ -472,33 +1042,42 @@ class Database:
             asks about that specialized audience or document number.
             """
             doc_num = (r["doc_number"] or "").lower()
-            title_l = (r["title"] or "").lower()
-            aud_l = (r["audience"] or "").lower()
+            title_l = strip_accents((r["title"] or "").lower())
+            aud_l = strip_accents((r["audience"] or "").lower())
 
             if explicit_doc and (explicit_doc in doc_num or explicit_doc in title_l):
                 return 0
 
             # 1. AEP / Tiên tiến / Chất lượng cao / POHE
-            if any(k in aud_l or k in title_l for k in ("aep", "tiên tiến", "pohe", "clc")):
-                if any(k in q_lower for k in ("aep", "tiên tiến", "chất lượng cao", "clc", "pohe", "phân tích kinh doanh")):
+            if any(k in aud_l or k in title_l for k in ("aep", "tien tien", "pohe", "clc")):
+                if any(k in q_ascii_lower for k in ("aep", "tien tien", "chat luong cao", "clc", "pohe", "phan tich kinh doanh")):
                     return 0
                 return 1
 
             # 2. Sau đại học / Thạc sĩ
-            if any(k in aud_l or k in title_l for k in ("thạc sĩ", "sau đại học", "luận văn", "lvths")):
-                if any(k in q_lower for k in ("thạc sĩ", "cao học", "sau đại học", "luận văn", "đề án tốt nghiệp", "đề án thạc sĩ")):
+            if any(k in aud_l or k in title_l for k in ("thac si", "sau dai hoc", "luan van", "lvths")):
+                if any(k in q_ascii_lower for k in ("thac si", "cao hoc", "sau dai hoc", "luan van", "de an tot nghiep", "de an thac si")):
                     return 0
                 return 1
 
-            # 3. Văn bằng 2
-            if "văn bằng 2" in aud_l or "vb2" in title_l:
-                if any(k in q_lower for k in ("văn bằng 2", "bằng thứ hai", "bằng thứ 2", "vb2")):
+            # 3. Văn bằng 2, Đào tạo từ xa (ĐTTX), Đại học tại chức (ĐHTC / VLVH)
+            chunk_low = strip_accents((r["text"] or "").lower())
+            if "van bang 2" in aud_l or "vb2" in title_l:
+                if any(k in q_ascii_lower for k in ("van bang 2", "bang thu hai", "bang thu 2", "vb2")):
+                    return 0
+                return 1
+            if (
+                any(k in chunk_low for k in ("qt_dttx", "dao tao tu xa", "qt_dhtc", "dai hoc tai chuc"))
+                and "qt_qldt" not in chunk_low
+                and "bo phan mot cua" not in chunk_low
+            ):
+                if any(k in q_ascii_lower for k in ("tu xa", "dttx", "tai chuc", "dhtc", "vua lam vua hoc", "vlvh")):
                     return 0
                 return 1
 
             # 4. Giảng viên / Đơn vị đào tạo (biên soạn giáo trình / mở ngành)
-            if "giảng viên & đơn vị" in aud_l or "mở ngành" in aud_l:
-                if any(k in q_lower for k in ("giáo trình", "biên soạn", "mở ngành", "thẩm định", "tài liệu giảng dạy", "giảng viên")):
+            if "giang vien & don vi" in aud_l or "mo nganh" in aud_l:
+                if any(k in q_ascii_lower for k in ("giao trinh", "bien soan", "mo nganh", "tham dinh", "tai lieu giang day", "giang vien")):
                     return 0
                 return 1
 
@@ -506,11 +1085,36 @@ class Database:
             #    Chuẩn CTĐT Môi trường 2333, Lưu trữ hồ sơ TT 08, Tư vấn học đường TT 18)
             if any(k in title_l for k in ("qd_1709", "qd_1645", "qd-2333", "thong_tu_08", "thong_tu_18")):
                 if any(
-                    k in q_lower
+                    k in q_ascii_lower
                     for k in (
-                        "1709", "1645", "2333", "thông tư 08", "thông tư 18", "hành chính nội bộ",
-                        "cơ sở dữ liệu", "dữ liệu mở", "môi trường", "lưu trữ", "tư vấn học đường",
-                        "công tác xã hội",
+                        "1709", "1645", "2333", "thong tu 08", "thong tu 18", "hanh chinh noi bo",
+                        "co so du lieu", "du lieu mo", "moi truong", "luu tru", "tu van hoc duong",
+                        "cong tac xa hoi",
+                    )
+                ):
+                    return 0
+                return 1
+
+            # 6. Tuyển sinh đầu vào / Thí sinh trúng tuyển (QĐ 715, Bảo lưu kết quả tuyển sinh, Tân sinh viên, Đề án TSDH,
+            #    và các mục thủ tục tuyển sinh ở đầu bảng quy trình học vụ tổng hợp)
+            #    Không lấn át văn bản đào tạo sinh viên đang học (hoãn thi, nghỉ học tạm thời, bảo lưu học tập)
+            #    trừ khi câu hỏi nhắc tới tuyển sinh / nhập học / thí sinh / học phí.
+            chunk_head = strip_accents((r["text"] or "")[:260].lower())
+            is_admission_doc = any(k in aud_l or k in title_l for k in ("tuyen sinh", "tuyen-sinh", "tsdh", "tan sinh vien"))
+            is_admission_chunk = any(
+                k in chunk_head
+                for k in ("bao luu ket qua tuyen sinh", "bao luu ket qua trung tuyen", "thi sinh trung tuyen", "tan sinh vien")
+            )
+            if is_admission_doc or is_admission_chunk:
+                is_tuition_cost_q = "hoc phi" in q_ascii_lower and not any(
+                    k in q_ascii_lower
+                    for k in ("ebills", "nguoihoc", "psc", "uis", "web", "he thong", "quet ma", "khac phuc", "hien thi", "no hoc phi", "thua", "thi cuoi ky")
+                )
+                if is_tuition_cost_q or any(
+                    k in q_ascii_lower
+                    for k in (
+                        "tuyen sinh", "trung tuyen", "nhap hoc", "tan sinh vien", "thi sinh",
+                        "xet tuyen", "chi tieu", "nguyen vong", "dau vao", "715", "2457", "k67",
                     )
                 ):
                     return 0
@@ -518,15 +1122,43 @@ class Database:
 
             return 0
 
-        q_term_set = set(terms)
+        q_term_set = set(terms) if has_diac else set(terms_ascii)
 
-        def _title_rank(r: sqlite3.Row) -> float:
-            """Boost documents whose title directly matches the query's core topic tokens."""
-            title_toks = set(content_tokens((r["title"] or "").replace("_", " ").replace(".", " ")))
+        def _combined_score(r: sqlite3.Row) -> float:
+            """Combine RRF rank score, title match bonus, and normalized BM25 tiebreaker (higher = better)."""
+            cid = r["id"]
+            rrf = rrf_scores.get(cid, 0.0)
+            title_raw = (r["title"] or "").replace("_", " ").replace(".", " ")
+            title_toks = set(content_tokens(title_raw)) if has_diac else set(content_tokens_ascii(title_raw))
             common = len(q_term_set & title_toks)
-            return float(r["rank"]) - (3.5 * common if common >= 2 else (1.5 if common == 1 and len(q_term_set) <= 2 else 0.0))
+            raw_title_bonus = (
+                0.003 * min(common, 4)
+                if common >= 2
+                else (0.0015 if common == 1 and len(q_term_set) <= 2 else 0.0)
+            )
+            # Scale down title bonus on long multi-sentence queries (>12 terms) so long procedure filenames
+            # don't drown out primary regulations (QD_712, 389, KH-474, QD_2081) via accidental overlap.
+            title_bonus = raw_title_bonus * min(1.0, 10.0 / max(len(q_term_set), 1))
+            bm_rank = bm25_by_id.get(cid, 0.0)
+            bm_bonus = min(0.012, max(0.0, -bm_rank / 2000.0))
+            # Soft preference (+4 pts) for regulations explicitly scoped to `target_cohort`
+            # over generic cohort-agnostic docs (keeps K60->1212 / K61-62->389 / K63+->712 ahead
+            # on core regulation queries without burying standalone procedure sheets).
+            cohort_bonus = 0.0
+            if (
+                target_cohort is not None
+                and r["cohort_from"] is not None
+                and r["cohort_to"] is not None
+                and r["cohort_from"] <= target_cohort <= r["cohort_to"]
+                and (r["validity_status"] or "active") in ("active", "cohort_bound")
+            ):
+                cohort_bonus = 0.004
+            # Slightly demote the compiled 32-procedure summary table (`2. final 22.3.2023`) so it
+            # doesn't crowd out the cleaner standalone procedure sheets or primary regulations in top 2.
+            dup_table_pen = -0.006 if (r["title"] or "").lower().startswith("2. final 22.3.2023") else 0.0
+            return rrf + title_bonus + bm_bonus + cohort_bonus + dup_table_pen
 
-        ranked = sorted(rows, key=lambda r: (_version_tier(r), _audience_penalty(r), _title_rank(r)))
+        ranked = sorted(rows, key=lambda r: (_version_tier(r), _audience_penalty(r), -_combined_score(r)))
         picked = ranked[:k]
 
         # Co-retrieve amending document if an 'amended' document (e.g. QĐ 2081 -> QĐ 554) was picked
@@ -544,11 +1176,54 @@ class Database:
                         picked_ids.add(r["id"])
                         break
 
+        # Expand adjacent continuation chunks (e.g. colon-ended clause intros or mid-list splits).
+        # Preserve the highest rank/score whenever a higher-ranked body chunk (e.g. Điều 20 khoản 2)
+        # is absorbed into its lower-ranked heading/intro chunk (e.g. Điều 20 title + khoản 1).
+        expanded_texts: dict[int, str] = {}
+        merged_next_ids: set[int] = set()
+        merged_into: dict[int, sqlite3.Row] = {}
+        for r in picked:
+            if r["id"] in merged_next_ids:
+                continue
+            exp_txt, nxt_id = self._expand_continuation_text(r)
+            expanded_texts[r["id"]] = exp_txt
+            if nxt_id is not None:
+                merged_next_ids.add(nxt_id)
+                merged_into[nxt_id] = r
+
+        def _row_score(r: sqlite3.Row) -> float:
+            return (
+                round(_combined_score(r) * 1000.0, 4)
+                + (100.0 if _version_tier(r) == 0 else 0.0)
+                + (50.0 if _audience_penalty(r) == 0 else 0.0)
+            )
+
+        best_score_by_id: dict[int, float] = {r["id"]: _row_score(r) for r in picked}
+        for nxt_id, parent_row in merged_into.items():
+            if nxt_id in best_score_by_id:
+                best_score_by_id[parent_row["id"]] = max(
+                    best_score_by_id[parent_row["id"]], best_score_by_id[nxt_id]
+                )
+
+        final_picked: list[sqlite3.Row] = []
+        seen_final: set[int] = set()
+        for r in picked:
+            target = r
+            seen_chain: set[int] = set()
+            while target["id"] in merged_into and target["id"] not in seen_chain:
+                seen_chain.add(target["id"])
+                target = merged_into[target["id"]]
+            if target["id"] in seen_final:
+                continue
+            seen_final.add(target["id"])
+            final_picked.append(target)
+
         noted_docs: set[int] = set()
 
         def _format_chunk_text(r: sqlite3.Row) -> str:
             from quycheneu.versioning import extract_version_metadata
 
+            body_text = expanded_texts.get(r["id"], r["text"])
             c_from, c_to = r["cohort_from"], r["cohort_to"]
             doc_num = r["doc_number"] or r["title"]
             vm = extract_version_metadata(r["title"])
@@ -563,8 +1238,8 @@ class Database:
                 if include_note:
                     noted_docs.add(r["doc_id"])
                 note_line = f"\n{vm.note}" if include_note else ""
-                return f"[Văn bản: {doc_num} | {cohort_info}]{note_line}\n{r['text']}"
-            return r["text"]
+                return f"[Văn bản: {doc_num} | {cohort_info}]{note_line}\n{body_text}"
+            return body_text
 
         return [
             Chunk(
@@ -575,10 +1250,10 @@ class Database:
                 text=_format_chunk_text(r),
                 course=r["course"],
                 kind=r["kind"],
-                score=-float(r["rank"]) + (100.0 if _version_tier(r) == 0 else 0.0),
+                score=best_score_by_id.get(r["id"], _row_score(r)),
                 topic=r["topic"],
             )
-            for r in picked
+            for r in final_picked
         ]
 
     def detect_cohort_conflict(self, query: str, citations: list[str] | None = None) -> list[str]:
@@ -596,17 +1271,19 @@ class Database:
             }
             if not (cited_titles & cohort_titles):
                 return []
-        terms = content_tokens(query)
+        has_diac = not is_diacritic_sparse(query)
+        terms = content_tokens(query) if has_diac else content_tokens_ascii(query)
         if not terms:
             return []
+        fts_tbl = "chunks_fts" if has_diac else "chunks_fts_ascii"
         match = " OR ".join(f'"{t}"' for t in dict.fromkeys(terms))
         rows = self.conn.execute(
-            "SELECT DISTINCT d.doc_number, d.title, d.cohort_from, d.cohort_to, d.validity_status "
-            "FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid JOIN documents d ON d.id = c.doc_id "
-            "WHERE chunks_fts MATCH ? AND d.active = 1 AND d.cohort_from IS NOT NULL "
-            "AND d.validity_status IN ('active', 'cohort_bound') "
-            "AND d.relation_type IN ('replaces', 'replaced_by') "
-            "ORDER BY bm25(chunks_fts) LIMIT 12",
+            f"SELECT DISTINCT d.doc_number, d.title, d.cohort_from, d.cohort_to, d.validity_status "
+            f"FROM {fts_tbl} JOIN chunks c ON c.id = {fts_tbl}.rowid JOIN documents d ON d.id = c.doc_id "
+            f"WHERE {fts_tbl} MATCH ? AND d.active = 1 AND d.cohort_from IS NOT NULL "
+            f"AND d.validity_status IN ('active', 'cohort_bound') "
+            f"AND d.relation_type IN ('replaces', 'replaced_by') "
+            f"ORDER BY bm25({fts_tbl}) LIMIT 12",
             (match,),
         ).fetchall()
         has_old = any((r["cohort_to"] or 99) < 63 for r in rows)
@@ -650,11 +1327,12 @@ class Database:
 
     # ---- facts -----------------------------------------------------------------------
     def add_facts(self, doc_id: int, facts: list[tuple[int, str, str]]) -> None:
-        self.conn.executemany(
-            "INSERT INTO facts (doc_id, page, attribute, value) VALUES (?, ?, ?, ?)",
-            [(doc_id, page, attr, value) for page, attr, value in facts],
-        )
-        self.conn.commit()
+        with self._write_lock:
+            self.conn.executemany(
+                "INSERT INTO facts (doc_id, page, attribute, value) VALUES (?, ?, ?, ?)",
+                [(doc_id, page, attr, value) for page, attr, value in facts],
+            )
+            self.conn.commit()
 
     def all_facts(self, *, session_id: str | None = None) -> list[Fact]:
         rows = self.conn.execute(
@@ -668,11 +1346,22 @@ class Database:
 
     # ---- traces ----------------------------------------------------------------------
     def add_trace(self, row: dict) -> None:
-        self.conn.execute(
-            "INSERT OR REPLACE INTO traces (trace_id, ts, question, path, intent, confidence, latency_ms, "
-            "llm_calls, llm_tokens, steps) VALUES (:trace_id, :ts, :question, :path, :intent, :confidence, "
-            ":latency_ms, :llm_calls, :llm_tokens, :steps)", row)
-        self.conn.commit()
+        payload = {
+            "answer": "",
+            "grounding_score": None,
+            "is_idk": 0,
+            "g2_trimmed": 0,
+            **row,
+        }
+        with self._write_lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO traces (trace_id, ts, question, path, intent, confidence, latency_ms, "
+                "llm_calls, llm_tokens, steps, answer, grounding_score, is_idk, g2_trimmed) "
+                "VALUES (:trace_id, :ts, :question, :path, :intent, :confidence, "
+                ":latency_ms, :llm_calls, :llm_tokens, :steps, :answer, :grounding_score, :is_idk, :g2_trimmed)",
+                payload,
+            )
+            self.conn.commit()
 
     def get_trace(self, trace_id: str) -> sqlite3.Row | None:
         """Exact id, or a unique prefix (like git short hashes)."""
@@ -685,38 +1374,192 @@ class Database:
 
     # ---- audit -----------------------------------------------------------------------
     def audit(self, action: str, detail: str) -> None:
-        self.conn.execute("INSERT INTO audit (ts, action, detail) VALUES (?, ?, ?)",
-                          (time.time(), action, detail))
-        self.conn.commit()
+        with self._write_lock:
+            self.conn.execute("INSERT INTO audit (ts, action, detail) VALUES (?, ?, ?)",
+                              (time.time(), action, detail))
+            self.conn.commit()
 
     def audit_log(self, limit: int = 50) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM audit ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
+    # ---- feedback & knowledge gaps ---------------------------------------------------
+    def add_feedback(
+        self,
+        trace_id: str,
+        rating: int,
+        *,
+        comment: str = "",
+        session_id: str = "",
+        question: str = "",
+        answer: str = "",
+    ) -> int:
+        from quycheneu.guardrails.pii import redact
+
+        r_val = 1 if rating >= 0 else -1
+        c_clean = redact(comment.strip())[:600]
+        q_clean = redact(question.strip())[:500]
+        a_clean = redact(answer.strip())[:1000]
+        with self._write_lock:
+            existing = self.conn.execute(
+                "SELECT id FROM feedback WHERE trace_id = ? AND session_id = ?",
+                (trace_id, session_id),
+            ).fetchone()
+            if existing is not None:
+                self.conn.execute(
+                    "UPDATE feedback SET rating = ?, comment = ?, created_at = ? WHERE id = ?",
+                    (r_val, c_clean, time.time(), existing["id"]),
+                )
+                self.conn.commit()
+                return int(existing["id"])
+            cur = self.conn.execute(
+                "INSERT INTO feedback (trace_id, session_id, rating, comment, question, answer, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (trace_id, session_id, r_val, c_clean, q_clean, a_clean, time.time()),
+            )
+            self.conn.commit()
+            return int(cur.lastrowid)
+
+    def feedback_summary(self) -> dict[str, int | float]:
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS total, "
+            "SUM(CASE WHEN rating > 0 THEN 1 ELSE 0 END) AS up_cnt, "
+            "SUM(CASE WHEN rating < 0 THEN 1 ELSE 0 END) AS down_cnt "
+            "FROM feedback"
+        ).fetchone()
+        total = int(row["total"] or 0)
+        up = int(row["up_cnt"] or 0)
+        down = int(row["down_cnt"] or 0)
+        return {
+            "total": total,
+            "thumbs_up": up,
+            "thumbs_down": down,
+            "satisfaction_rate": round(up / total, 4) if total else 0.0,
+        }
+
+    def list_knowledge_gaps(self, limit: int = 80) -> list[dict]:
+        """Aggregate IDK traces, G2-trimmed answers, and thumbs-down feedback for Admin Data Flywheel."""
+        fb_rows = self.conn.execute(
+            "SELECT f.trace_id, f.rating, f.comment, f.question AS fb_q, f.answer AS fb_a, f.created_at, "
+            "t.ts, t.question AS tr_q, t.answer AS tr_a, t.path, t.intent, t.grounding_score, t.is_idk, t.g2_trimmed "
+            "FROM feedback f LEFT JOIN traces t ON t.trace_id = f.trace_id "
+            "WHERE f.rating < 0 ORDER BY f.created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        tr_rows = self.conn.execute(
+            "SELECT trace_id, ts, question, answer, path, intent, grounding_score, is_idk, g2_trimmed "
+            "FROM traces WHERE path != 'BLOCKED' AND (is_idk = 1 OR g2_trimmed = 1 OR "
+            "(grounding_score IS NOT NULL AND grounding_score < 0.7)) "
+            "ORDER BY ts DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+        merged: dict[str, dict] = {}
+        for r in fb_rows:
+            tid = r["trace_id"]
+            reasons = ["thumbs_down"]
+            if r["is_idk"]:
+                reasons.append("idk")
+            if r["g2_trimmed"] or (r["grounding_score"] is not None and float(r["grounding_score"]) < 0.7):
+                reasons.append("g2_trimmed")
+            merged[tid] = {
+                "trace_id": tid,
+                "ts": float(r["created_at"] or r["ts"] or 0.0),
+                "question": (r["tr_q"] or r["fb_q"] or "").strip(),
+                "answer": (r["tr_a"] or r["fb_a"] or "").strip(),
+                "path": r["path"] or "S2",
+                "intent": r["intent"] or "explain",
+                "grounding_score": round(float(r["grounding_score"]), 3) if r["grounding_score"] is not None else None,
+                "comment": r["comment"] or "",
+                "reasons": reasons,
+            }
+        for r in tr_rows:
+            tid = r["trace_id"]
+            reasons = []
+            if r["is_idk"]:
+                reasons.append("idk")
+            if r["g2_trimmed"] or (r["grounding_score"] is not None and float(r["grounding_score"]) < 0.7):
+                reasons.append("g2_trimmed")
+            if tid in merged:
+                for rs in reasons:
+                    if rs not in merged[tid]["reasons"]:
+                        merged[tid]["reasons"].append(rs)
+            else:
+                merged[tid] = {
+                    "trace_id": tid,
+                    "ts": float(r["ts"] or 0.0),
+                    "question": (r["question"] or "").strip(),
+                    "answer": (r["answer"] or "").strip(),
+                    "path": r["path"] or "S2",
+                    "intent": r["intent"] or "explain",
+                    "grounding_score": round(float(r["grounding_score"]), 3) if r["grounding_score"] is not None else None,
+                    "comment": "",
+                    "reasons": reasons,
+                }
+        return sorted(merged.values(), key=lambda x: -x["ts"])[:limit]
+
+    # ---- citation preview & orphaned personal sessions -------------------------------
+    def get_page_chunks(self, doc_id: int, page: int) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT id, page, topic, text FROM chunks WHERE doc_id = ? AND page = ? ORDER BY id",
+            (doc_id, page),
+        ).fetchall()
+
+    def get_doc_page_count(self, doc_id: int) -> int:
+        row = self.conn.execute("SELECT MAX(page) AS mp FROM chunks WHERE doc_id = ?", (doc_id,)).fetchone()
+        return int(row["mp"] or 1) if row else 1
+
+    def list_active_personal_sessions(self) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT d.session_id, COUNT(d.id) AS doc_count, MAX(d.created_at) AS last_doc_ts, "
+            "(SELECT MAX(m.ts) FROM memory_turns m WHERE m.session_id = d.session_id) AS last_mem_ts "
+            "FROM documents d "
+            "WHERE d.active = 1 AND d.kind = 'personal' AND d.session_id IS NOT NULL "
+            "GROUP BY d.session_id ORDER BY last_doc_ts DESC"
+        ).fetchall()
+        out = []
+        for r in rows:
+            last_activity = max(float(r["last_doc_ts"] or 0.0), float(r["last_mem_ts"] or 0.0))
+            out.append({
+                "session_id": r["session_id"],
+                "doc_count": int(r["doc_count"]),
+                "last_activity": last_activity,
+            })
+        return out
+
+    def stale_personal_sessions(self, max_idle_hours: float = 12.0) -> list[str]:
+        cutoff = time.time() - max(0.0, max_idle_hours) * 3600.0
+        return [
+            s["session_id"]
+            for s in self.list_active_personal_sessions()
+            if s["last_activity"] <= cutoff
+        ]
 
     # ---- conversation memory ---------------------------------------------------------
     def add_memory_turn(self, session_id: str, turn, *, max_turns: int = 5) -> None:
         import json
         from quycheneu.guardrails.pii import redact
 
-        self.conn.execute(
-            "INSERT INTO memory_turns (session_id, ts, question, resolved_question, answer, intent, path, citations) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                session_id,
-                turn.ts,
-                redact(turn.question),
-                redact(turn.resolved_question),
-                redact(turn.answer),
-                turn.intent,
-                turn.path,
-                json.dumps(turn.citations, ensure_ascii=False),
-            ),
-        )
-        self.conn.execute(
-            "DELETE FROM memory_turns WHERE session_id = ? AND id NOT IN "
-            "(SELECT id FROM memory_turns WHERE session_id = ? ORDER BY id DESC LIMIT ?)",
-            (session_id, session_id, max_turns),
-        )
-        self.conn.commit()
+        with self._write_lock:
+            self.conn.execute(
+                "INSERT INTO memory_turns (session_id, ts, question, resolved_question, answer, intent, path, citations) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    turn.ts,
+                    redact(turn.question),
+                    redact(turn.resolved_question),
+                    redact(turn.answer),
+                    turn.intent,
+                    turn.path,
+                    json.dumps(turn.citations, ensure_ascii=False),
+                ),
+            )
+            self.conn.execute(
+                "DELETE FROM memory_turns WHERE session_id = ? AND id NOT IN "
+                "(SELECT id FROM memory_turns WHERE session_id = ? ORDER BY id DESC LIMIT ?)",
+                (session_id, session_id, max_turns),
+            )
+            self.conn.commit()
 
     def load_memory_turns(self, session_id: str, limit: int = 5) -> list:
         import json
@@ -741,11 +1584,12 @@ class Database:
         ]
 
     def clear_memory_turns(self, session_id: str | None = None) -> None:
-        if session_id:
-            self.conn.execute("DELETE FROM memory_turns WHERE session_id = ?", (session_id,))
-        else:
-            self.conn.execute("DELETE FROM memory_turns")
-        self.conn.commit()
+        with self._write_lock:
+            if session_id:
+                self.conn.execute("DELETE FROM memory_turns WHERE session_id = ?", (session_id,))
+            else:
+                self.conn.execute("DELETE FROM memory_turns")
+            self.conn.commit()
 
     def list_memory_sessions(self) -> list[sqlite3.Row]:
         return self.conn.execute(

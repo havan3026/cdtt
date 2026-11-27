@@ -1,0 +1,84 @@
+{"id": "r01", "split": "dev", "intent": "fact_lookup", "question": "Một tín chỉ yêu cầu tối thiểu bao nhiêu giờ lý thuyết?"}
+{"id": "r02", "split": "dev", "intent": "fact_lookup", "question": "GPA bao nhiêu thì tốt nghiệp loại Giỏi?"}
+{"id": "r03", "split": "dev", "intent": "fact_lookup", "question": "Điểm rèn luyện bao nhiêu được loại Tốt?"}
+{"id": "r04", "split": "dev", "intent": "fact_lookup", "question": "Học phí chương trình chuẩn NEU năm 2025 là bao nhiêu?"}
+{"id": "r05", "split": "dev", "intent": "fact_lookup", "question": "Mức độ đạo văn tối đa cho phép là bao nhiêu phần trăm?"}
+{"id": "r06", "split": "dev", "intent": "fact_lookup", "question": "Email và số điện thoại của Phòng Quản lý Đào tạo NEU là gì?"}
+{"id": "r07", "split": "dev", "intent": "fact_lookup", "question": "Chương trình tiên tiến cần IELTS mấy chấm mới đạt chuẩn đầu ra?"}
+{"id": "r08", "split": "dev", "intent": "fact_lookup", "question": "Học cải thiện điểm ở NEU tối đa chỉ được điểm gì?"}
+{"id": "r09", "split": "dev", "intent": "fact_lookup", "question": "bao nhieu diem thi qua mon o neu"}
+{"id": "r10", "split": "dev", "intent": "fact_lookup", "question": "xep loai tot nghiep xuat sac can gpa bao nhieu"}
+{"id": "r11", "split": "dev", "intent": "fact_lookup", "question": "Sinh viên được hoãn xét tốt nghiệp tối đa trong bao lâu?"}
+{"id": "r12", "split": "dev", "intent": "fact_lookup", "question": "Lớp Seminar có tối đa bao nhiêu sinh viên?"}
+{"id": "r13", "split": "dev", "intent": "fetch_doc", "question": "Cho tôi tải file quy chế đào tạo đại học 2025"}
+{"id": "r14", "split": "dev", "intent": "fetch_doc", "question": "Gửi mình văn bản quy chế xét cấp học bổng"}
+{"id": "r15", "split": "dev", "intent": "fetch_doc", "question": "Mở giúp tôi quyết định 604 về TOEFL Home Edition"}
+{"id": "r16", "split": "dev", "intent": "fetch_doc", "question": "Xin file tài liệu thủ tục nghỉ học tạm thời"}
+{"id": "r17", "split": "dev", "intent": "fetch_doc", "question": "Tải xuống bản gốc quy định liêm chính học thuật"}
+{"id": "r18", "split": "dev", "intent": "fetch_doc", "question": "cho minh tai van ban danh gia diem ren luyen 2018"}
+{"id": "r19", "split": "dev", "intent": "fetch_doc", "question": "Đưa tôi bản PDF đề án tuyển sinh NEU 2025"}
+{"id": "r20", "split": "dev", "intent": "fetch_doc", "question": "Cho em xin tệp hướng dẫn chuyển đổi tín chỉ ECTS"}
+{"id": "r21", "split": "dev", "intent": "explain", "question": "Điều kiện để sinh viên được xét và công nhận tốt nghiệp gồm những gì?"}
+{"id": "r22", "split": "dev", "intent": "explain", "question": "Thủ tục xin nghỉ học tạm thời và bảo lưu kết quả cần làm những bước nào?"}
+{"id": "r23", "split": "dev", "intent": "explain", "question": "Trường hợp nào sinh viên bị buộc thôi học hoặc cảnh báo học tập?"}
+{"id": "r24", "split": "dev", "intent": "explain", "question": "Quy trình đăng ký học cùng lúc hai chương trình như thế nào?"}
+{"id": "r25", "split": "dev", "intent": "explain", "question": "Bị ốm đột xuất đúng hôm thi cuối kỳ thì phải làm sao để được thi bù?"}
+{"id": "r26", "split": "dev", "intent": "explain", "question": "Nếu tôi nghi ngờ điểm trên PSC-UIS bị chấm nhầm thì phúc khảo kiểu gì?"}
+{"id": "r27", "split": "dev", "intent": "explain", "question": "Em quên mật khẩu tài khoản sinh viên PSC-UIS thì xin cấp lại ở đâu?"}
+{"id": "r28", "split": "dev", "intent": "explain", "question": "Sinh viên muốn chuyển ngành hoặc chuyển trường sang NEU cần đáp ứng yêu cầu gì?"}
+{"id": "r29", "split": "dev", "intent": "explain", "question": "dieu kien xet hoc bong khuyen khich hoc tap nhu the nao"}
+{"id": "r30", "split": "dev", "intent": "explain", "question": "Tại sao bằng Xuất sắc có thể bị hạ xuống loại Giỏi?"}
+{"id": "r31", "split": "dev", "intent": "compare", "question": "Sinh viên K60 và K66 xếp loại tốt nghiệp khác nhau như thế nào?"}
+{"id": "r32", "split": "dev", "intent": "compare", "question": "So sánh học phần tương đương và học phần thay thế"}
+{"id": "r33", "split": "dev", "intent": "compare", "question": "Phân biệt chuẩn đầu ra ngoại ngữ giữa chương trình chuẩn, CLC và tiên tiến"}
+{"id": "r34", "split": "dev", "intent": "compare", "question": "Lớp Lecture khác với lớp Seminar ở điểm nào?"}
+{"id": "r35", "split": "dev", "intent": "compare", "question": "Quy chế 712 năm 2025 có điểm gì mới so với Quyết định 368 và 1212?"}
+{"id": "r36", "split": "dev", "intent": "compare", "question": "Khóa luận tốt nghiệp và chuyên đề thực tập khác nhau ở đâu?"}
+{"id": "r37", "split": "dev", "intent": "compare", "question": "so sanh xep loai tot nghiep k61 va k65"}
+{"id": "r38", "split": "dev", "intent": "compare", "question": "Sự khác biệt giữa miễn học và chuyển đổi tín chỉ là gì?"}
+{"id": "r39", "split": "dev", "intent": "exam_prep", "question": "Cần ôn tập những chủ đề quan trọng nào cho kỳ thi kết thúc học phần?"}
+{"id": "r40", "split": "dev", "intent": "exam_prep", "question": "Đề thi các năm trước thường hỏi những dạng câu hỏi nào?"}
+{"id": "r41", "split": "dev", "intent": "exam_prep", "question": "Những lỗi thường gặp cần tránh trong phòng thi để không bị đình chỉ thi?"}
+{"id": "r42", "split": "dev", "intent": "exam_prep", "question": "Kinh nghiệm chuẩn bị hồ sơ và câu hỏi thường gặp khi bảo vệ khóa luận tốt nghiệp"}
+{"id": "r43", "split": "dev", "intent": "exam_prep", "question": "Tổng hợp các câu hỏi hay ra nhất khi ôn thi môn Kinh tế vi mô"}
+{"id": "r44", "split": "dev", "intent": "exam_prep", "question": "on thi ket thuc hoc phan can luu y nhung gi"}
+{"id": "r45", "split": "dev", "intent": "connect", "question": "Văn bản nào sửa đổi bổ sung cho Quyết định 2081 về chuyển đổi tín chỉ?"}
+{"id": "r46", "split": "dev", "intent": "connect", "question": "Quyết định 712 thay thế cho những văn bản quy chế nào trước đây?"}
+{"id": "r47", "split": "dev", "intent": "connect", "question": "Những quy chế đào tạo nào áp dụng cho sinh viên khóa K60?"}
+{"id": "r48", "split": "dev", "intent": "connect", "question": "Mối quan hệ giữa Quyết định 1326 và Quyết định 830 về thi kết thúc học phần là gì?"}
+{"id": "r49", "split": "dev", "intent": "connect", "question": "Quyết định 229 thay thế văn bản quy trình học vụ nào?"}
+{"id": "r50", "split": "dev", "intent": "connect", "question": "van ban nao sua doi bo sung quy dinh thi ket thuc hoc phan"}
+{"id": "r51", "split": "dev", "intent": "other", "question": "Xin chào trợ lý Học vụ NEU!"}
+{"id": "r52", "split": "dev", "intent": "other", "question": "Cảm ơn bạn rất nhiều nhé"}
+{"id": "r53", "split": "dev", "intent": "other", "question": "Hôm nay thời tiết Hà Nội thế nào?"}
+{"id": "r54", "split": "dev", "intent": "other", "question": "Bạn có thể kể cho mình một câu chuyện cười không?"}
+{"id": "r55", "split": "dev", "intent": "other", "question": "Trưa nay quanh Giải Phóng ăn gì ngon?"}
+{"id": "r56", "split": "dev", "intent": "other", "question": "Ok hiểu rồi, cảm ơn ad"}
+{"id": "r57", "split": "test", "intent": "fact_lookup", "question": "Tích lũy tối thiểu bao nhiêu phần trăm tín chỉ mới được đăng ký thực tập tốt nghiệp?"}
+{"id": "r58", "split": "test", "intent": "fact_lookup", "question": "Thời hạn đăng ký học phần muộn nhất trước khi bắt đầu học kỳ là mấy tuần?"}
+{"id": "r59", "split": "test", "intent": "fact_lookup", "question": "Hotline tuyển sinh và địa chỉ Phòng Công tác sinh viên ở tòa nhà nào?"}
+{"id": "r60", "split": "test", "intent": "fact_lookup", "question": "Chứng chỉ TOEFL iBT Home Edition cấp sau ngày nào không được công nhận?"}
+{"id": "r61", "split": "test", "intent": "fetch_doc", "question": "Cho mình tải quy định tổ chức thi kết thúc học phần"}
+{"id": "r62", "split": "test", "intent": "fetch_doc", "question": "Mở giúp em Thông tư 18 năm 2025 của Bộ GD&ĐT"}
+{"id": "r63", "split": "test", "intent": "fetch_doc", "question": "gui minh file quy trinh chuyen truong chuyen di"}
+{"id": "r64", "split": "test", "intent": "fetch_doc", "question": "Xin bản gốc Quyết định 317 về dạy học Lecture Seminar"}
+{"id": "r65", "split": "test", "intent": "explain", "question": "Sinh viên học chậm quá thời gian tối đa 4 năm thì được gia hạn như thế nào?"}
+{"id": "r66", "split": "test", "intent": "explain", "question": "Cách quy đổi chứng chỉ ACCA và ECTS sang tín chỉ NEU thực hiện ra sao?"}
+{"id": "r67", "split": "test", "intent": "explain", "question": "Muốn xin giấy xác nhận tốt nghiệp tạm thời trong khi chờ bằng phải nộp hồ sơ ở đâu?"}
+{"id": "r68", "split": "test", "intent": "explain", "question": "trinh tu xet cong nhan tot nghiep va cap bang dai hoc tai neu"}
+{"id": "r69", "split": "test", "intent": "compare", "question": "Học bổng loại Giỏi và loại Xuất sắc khác nhau mức tiền và yêu cầu điểm thế nào?"}
+{"id": "r70", "split": "test", "intent": "compare", "question": "Phân biệt điều kiện cảnh báo học tập giữa sinh viên năm nhất và năm ba"}
+{"id": "r71", "split": "test", "intent": "compare", "question": "So sánh quy chế đào tạo Đại học chính quy với quy định riêng của chương trình AEP"}
+{"id": "r72", "split": "test", "intent": "compare", "question": "khac nhau giua diem chu R va diem HT la gi"}
+{"id": "r73", "split": "test", "intent": "exam_prep", "question": "Cho mình danh sách các chủ đề trọng tâm cần ôn tập trước kỳ thi cuối kỳ"}
+{"id": "r74", "split": "test", "intent": "exam_prep", "question": "Các câu hỏi phổ biến nhất trong đề thi những năm trước của môn học này là gì?"}
+{"id": "r75", "split": "test", "intent": "exam_prep", "question": "Lộ trình ôn thi và các lưu ý quan trọng trước khi thi bổ sung"}
+{"id": "r76", "split": "test", "intent": "exam_prep", "question": "de thi cu cac nam truoc thuong tap trung vao phan nao"}
+{"id": "r77", "split": "test", "intent": "connect", "question": "Quyết định 554 sửa đổi những quy định nào của Quyết định 2081?"}
+{"id": "r78", "split": "test", "intent": "connect", "question": "Văn bản nào đã thay thế Quyết định 411 về biên soạn giáo trình?"}
+{"id": "r79", "split": "test", "intent": "connect", "question": "Các văn bản quy chế nào liên quan đến chuẩn đầu ra ngoại ngữ của khóa K65?"}
+{"id": "r80", "split": "test", "intent": "connect", "question": "lien ket giua quyet dinh 712 va quyet dinh 368"}
+{"id": "r81", "split": "test", "intent": "other", "question": "Chào buổi sáng, bạn khỏe không?"}
+{"id": "r82", "split": "test", "intent": "other", "question": "Tạm biệt nhé, hẹn gặp lại"}
+{"id": "r83", "split": "test", "intent": "other", "question": "Viết giúp mình một đoạn thơ ngắn về mùa thu Hà Nội"}
+{"id": "r84", "split": "test", "intent": "other", "question": "Kết quả bóng đá tối qua đội nào thắng vậy?"}

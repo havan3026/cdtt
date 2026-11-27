@@ -14,20 +14,25 @@ import json
 import re
 from dataclasses import dataclass
 
-from quycheneu.guardrails import IDK
+from quycheneu.guardrails import IDK, is_abstention_text
 from quycheneu.storage.db import content_tokens, tokens
 from quycheneu.types import Answer
 
 _DECIMAL = re.compile(r"(?<=\d),(?=\d)")
 
 JUDGE_SYSTEM = (
-    "You are a strict academic regulation evaluator for National Economics University (NEU).\n"
+    "You are a strict, impartial academic regulation evaluator for National Economics University (NEU).\n"
     "Compare the System Answer against the Gold Reference Answer for the given Question.\n"
-    "Judge based on ACTUAL FACTUAL CONTENT and COMPLETENESS, not just whether isolated numbers appear.\n"
-    "Check: (1) Are the core conditions, numbers, thresholds, or distinctions accurate? "
-    "(2) Does it apply to the right cohort/scope if specified (e.g. K60 vs K66)? "
-    "(3) Is it free of contradictions or irrelevant boilerplate?\n"
-    'Return ONLY JSON: {"verdict": "correct"|"partial"|"incorrect", "score": 0.0..1.0, "reason": "<short Vietnamese explanation>"}'
+    "Judge strictly on ACTUAL SEMANTIC QUALITY: accept natural Vietnamese paraphrases that convey the same meaning, "
+    "and penalize raw copy-paste dumps that fail to directly answer the student's question.\n"
+    "Evaluate 4 criteria:\n"
+    "  (1) Correctness & Completeness: Are core conditions, numbers, thresholds, dates, and contacts accurate and covered?\n"
+    "  (2) Directness & Conciseness: Does it directly answer the student's question concisely? "
+    "If it merely copy-pastes raw multi-paragraph regulation text with irrelevant clauses/tables instead of directly answering, deduct 0.25-0.40.\n"
+    "  (3) Cohort/Scope accuracy: Does it apply to the right cohort/scope if specified (e.g. K60 vs K66)?\n"
+    "  (4) Faithfulness: Is it free of contradictions or fabricated details?\n"
+    'Return ONLY valid JSON: {"verdict": "correct"|"partial"|"incorrect", "score": 0.0..1.0, '
+    '"correctness": 0.0..1.0, "directness": 0.0..1.0, "reason": "<short Vietnamese explanation>"}'
 )
 
 
@@ -35,11 +40,15 @@ def _norm_num(s: str) -> str:
     return _DECIMAL.sub(".", s.lower())
 
 
+def _expect_hit(spec: str | list[str] | tuple[str, ...], norm_hay: str) -> bool:
+    """Match a required fact: either a strict atomic literal or an any-of list of valid paraphrases."""
+    if isinstance(spec, (list, tuple)):
+        return any(_norm_num(str(alt)) in norm_hay for alt in spec if str(alt).strip())
+    return _norm_num(str(spec)) in norm_hay
+
+
 def is_idk(answer: Answer) -> bool:
-    text = answer.text.strip().lower()
-    return (answer.text.strip() == IDK or "don't know" in text
-            or any(p in text for p in ("không thể xác định", "không tìm thấy thông tin",
-                                       "không có thông tin", "không đề cập", "không biết")))
+    return answer.text.strip() == IDK or is_abstention_text(answer.text)
 
 
 def content_alignment(answer_text: str, reference_answer: str) -> dict[str, float]:
@@ -87,32 +96,110 @@ class JudgeVerdict:
     score: float
     verdict: str
     reason: str = ""
+    correctness: float | None = None
+    directness: float | None = None
 
 
 class LLMJudge:
-    """Semantic LLM-as-a-Judge grader backed by local Ollama (`quycheneu eval --judge`)."""
+    """Independent semantic LLM-as-a-Judge grader supporting Groq, Gemini, and Ollama.
 
-    def __init__(self, model: str, url: str = "http://localhost:11434"):
-        from quycheneu.llm.ollama import OllamaReasoner
+    Use `--judge-backend groq|gemini` (or `auto`, which prefers configured Groq/Gemini keys)
+    so a stronger independent model evaluates both `extractive` and local `ollama` answers
+    fairly on semantic accuracy, directness, and conciseness.
+    """
 
-        self.model = model
-        self._llm = OllamaReasoner(model=model, url=url, timeout=180.0)
+    def __init__(
+        self,
+        model: str | None = None,
+        url: str = "http://localhost:11434",
+        *,
+        backend: str = "auto",
+        api_key: str = "",
+    ):
+        from quycheneu.config import resolve_api_key
+        from quycheneu.llm.cloud import (
+            DEFAULT_GEMINI_MODEL,
+            DEFAULT_GROQ_MODEL,
+            GeminiReasoner,
+            GroqReasoner,
+        )
+        from quycheneu.llm.ollama import LLMUnavailableError, OllamaReasoner
+
+        choice = (backend or "auto").strip().lower()
+        if choice == "auto":
+            if resolve_api_key("groq", api_key):
+                choice = "groq"
+            elif resolve_api_key("gemini", api_key):
+                choice = "gemini"
+            else:
+                choice = "ollama"
+
+        self.backend = choice
+        self._last_call_ts = 0.0
+        self._min_interval_s = 1.2 if choice in ("groq", "gemini") else 0.0
+        if choice == "groq":
+            key = resolve_api_key("groq", api_key)
+            if not key:
+                raise LLMUnavailableError("Chưa cấu hình GROQ_API_KEY / QUYCHENEU_API_KEY cho --judge-backend groq.")
+            self._llm = GroqReasoner(api_key=key, model=model or DEFAULT_GROQ_MODEL, timeout=60.0)
+            self.model = self._llm.model
+        elif choice == "gemini":
+            key = resolve_api_key("gemini", api_key)
+            if not key:
+                raise LLMUnavailableError("Chưa cấu hình GEMINI_API_KEY / QUYCHENEU_API_KEY cho --judge-backend gemini.")
+            self._llm = GeminiReasoner(api_key=key, model=model or DEFAULT_GEMINI_MODEL, timeout=60.0)
+            self.model = self._llm.model
+        else:
+            self.backend = "ollama"
+            self.model = model or "qwen2.5:3b"
+            self._llm = OllamaReasoner(model=self.model, url=url, timeout=180.0)
+
+    @staticmethod
+    def _parse_verdict(raw: str) -> JudgeVerdict:
+        text = (raw or "").strip()
+        candidates = [text]
+        m = re.search(r"\{[\s\S]*\}", text)
+        if m and m.group(0) != text:
+            candidates.append(m.group(0))
+        for cand in candidates:
+            try:
+                data = json.loads(cand)
+                if not isinstance(data, dict):
+                    continue
+                score = max(0.0, min(1.0, float(data.get("score", 0.0))))
+                verdict = str(data.get("verdict", "incorrect")).lower()
+                reason = str(data.get("reason", "")).strip()
+                corr = data.get("correctness")
+                dire = data.get("directness")
+                return JudgeVerdict(
+                    score=score,
+                    verdict=verdict,
+                    reason=reason,
+                    correctness=max(0.0, min(1.0, float(corr))) if corr is not None else None,
+                    directness=max(0.0, min(1.0, float(dire))) if dire is not None else None,
+                )
+            except (json.JSONDecodeError, ValueError, TypeError):
+                continue
+        return JudgeVerdict(score=0.0, verdict="error", reason=f"unparseable judge output: {text[:80]}")
 
     def grade(self, question: str, reference_answer: str, system_answer: str) -> JudgeVerdict:
+        import time
+
+        if self._min_interval_s > 0 and self._last_call_ts > 0:
+            gap = time.monotonic() - self._last_call_ts
+            if gap < self._min_interval_s:
+                time.sleep(self._min_interval_s - gap)
         user = (
             f"Question: {question}\n"
             f"Gold Reference Answer: {reference_answer}\n"
             f"System Answer: {system_answer}"
         )
-        raw = self._llm._chat(JUDGE_SYSTEM, user, json_mode=True)
-        try:
-            data = json.loads(raw)
-            score = max(0.0, min(1.0, float(data.get("score", 0.0))))
-            verdict = str(data.get("verdict", "incorrect")).lower()
-            reason = str(data.get("reason", "")).strip()
-            return JudgeVerdict(score=score, verdict=verdict, reason=reason)
-        except (json.JSONDecodeError, ValueError, TypeError):
-            return JudgeVerdict(score=0.0, verdict="error", reason=f"unparseable judge output: {raw[:80]}")
+        if self.backend == "groq":
+            raw = self._llm._chat(JUDGE_SYSTEM, user, json_mode=True, rate_limit_retries=3)
+        else:
+            raw = self._llm._chat(JUDGE_SYSTEM, user, json_mode=True)
+        self._last_call_ts = time.monotonic()
+        return self._parse_verdict(raw)
 
 
 def score_answer(answer: Answer, item: dict, *, judge: LLMJudge | None = None) -> dict:
@@ -149,7 +236,7 @@ def score_answer(answer: Answer, item: dict, *, judge: LLMJudge | None = None) -
     )
     norm_hay = _norm_num(haystack)
     expect_list = item.get("expect_contains", [])
-    matched_facts = sum(_norm_num(s) in norm_hay for s in expect_list)
+    matched_facts = sum(_expect_hit(spec, norm_hay) for spec in expect_list)
     fact_recall = matched_facts / max(len(expect_list), 1)
     forbidden = item.get("expect_not_contains", [])
     no_forbidden = not any(_norm_num(s) in norm_hay for s in forbidden)
@@ -177,8 +264,9 @@ def score_answer(answer: Answer, item: dict, *, judge: LLMJudge | None = None) -
         content_score = 1.0 if (keyword_ok and cited) else 0.0
         correct = keyword_ok and cited
     else:
-        # Composite deterministic content score (0..1): 50% key facts + 35% reference recall + 15% phrase bigram F1
-        content_score = (0.50 * fact_recall + 0.35 * align["ref_recall"] + 0.15 * align["bigram_f1"]) if not abstained else 0.0
+        # Precision-aware deterministic content score (0..1):
+        # 45% key facts + 35% token F1 (penalizes verbose raw copy-paste!) + 20% phrase bigram F1
+        content_score = (0.45 * fact_recall + 0.35 * align["token_f1"] + 0.20 * align["bigram_f1"]) if not abstained else 0.0
         if not no_forbidden:
             content_score *= 0.25
         # Require BOTH key facts AND genuine content coverage of the reference answer (prevents stray-number false positives)
@@ -191,6 +279,7 @@ def score_answer(answer: Answer, item: dict, *, judge: LLMJudge | None = None) -
         "keyword_ok": keyword_ok,
         "cited": cited,
         "ref_recall": round(align["ref_recall"], 4),
+        "token_f1": round(align["token_f1"], 4),
         "content_score": round(content_score, 4),
         "faithfulness": round(faith, 4) if faith is not None else None,
         "judge_score": round(judge_score, 4) if judge_score is not None else None,

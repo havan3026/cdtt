@@ -16,23 +16,26 @@ import hmac
 import io
 import json
 import os
+import queue
+import re
 import secrets
 import shutil
 import statistics
 import tempfile
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import Cookie, Depends, FastAPI, File, Form, Header, HTTPException, Query, Response, UploadFile
+from fastapi import Cookie, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from quycheneu.app import App, build_app
-from quycheneu.config import DEMO_DIR, DEMO_PASSPHRASE, REPO_ROOT, Settings, load_dotenv, save_env_updates
+from quycheneu.config import DEMO_DIR, DEMO_PASSPHRASE, REPO_ROOT, Settings, load_dotenv, resolve_api_key, save_env_updates
 from quycheneu.demo import load_manifest, register_in_manifest, unregister_from_manifest
 from quycheneu.graph import KnowledgeGraph
 from quycheneu.guardrails import check_input, check_pii
@@ -47,6 +50,7 @@ from quycheneu.guardrails.pii import (
 from quycheneu.ingest import ingest_file
 from quycheneu.ingest.parsers import SUPPORTED, UnsupportedFileError, parse
 from quycheneu.llm import LLMUnavailableError, ollama_status
+from quycheneu.llm.cloud import DEFAULT_GEMINI_MODEL, DEFAULT_GROQ_MODEL, PROVIDER_MODELS, _resolve_cloud_model
 from quycheneu.vault import VaultLockedError
 from quycheneu.versioning import (
     VALIDITY_LABELS,
@@ -80,6 +84,24 @@ STARTER_QUESTIONS: list[dict[str, str]] = [
 class ChatRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=2000)
     session_id: str = Field(default="web-default", min_length=1, max_length=128)
+
+
+class FeedbackRequest(BaseModel):
+    trace_id: str = Field(..., min_length=4, max_length=128)
+    rating: int = Field(..., ge=-1, le=1)
+    comment: str = Field(default="", max_length=600)
+    session_id: str = Field(default="web-default", max_length=128)
+
+
+class PromoteGapRequest(BaseModel):
+    trace_id: str = ""
+    id: str = ""
+    intent: str = "explain"
+    question: str = Field(..., min_length=3, max_length=1000)
+    expect_contains: list[str] = Field(default_factory=list)
+    expect_source: str = ""
+    reference_answer: str = ""
+    expect_idk: bool = False
 
 
 class SessionResetRequest(BaseModel):
@@ -120,6 +142,7 @@ class DocMetadataRequest(BaseModel):
 class EvalRunRequest(BaseModel):
     backend: str = "extractive"
     use_judge: bool = False
+    judge_backend: str = "auto"
     include_multiturn: bool = True
 
 
@@ -127,7 +150,7 @@ class QAItemRequest(BaseModel):
     id: str = Field(..., min_length=1, max_length=40)
     intent: str = "fact_lookup"
     question: str = Field(..., min_length=3)
-    expect_contains: list[str] = Field(default_factory=list)
+    expect_contains: list[str | list[str]] = Field(default_factory=list)
     expect_source: str = ""
     reference_answer: str = ""
     expect_idk: bool = False
@@ -162,15 +185,99 @@ class GuideUpdateRequest(BaseModel):
     content: str = Field(..., min_length=10)
 
 
+# ---- Security & Concurrency Helpers ------------------------------------------------------------
+class _RateLimiter:
+    """Thread-safe in-memory sliding-window rate limiter keyed by client IP."""
+
+    def __init__(self, max_hits: int, window_s: float):
+        self.max_hits = max(1, max_hits)
+        self.window_s = max(1.0, window_s)
+        self._lock = threading.Lock()
+        self._buckets: dict[str, deque[float]] = {}
+
+    def allow(self, key: str) -> tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - self.window_s
+        with self._lock:
+            dq = self._buckets.get(key)
+            if dq is None:
+                dq = deque()
+                self._buckets[key] = dq
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= self.max_hits:
+                retry_after = max(1, int(self.window_s - (now - dq[0])))
+                return False, retry_after
+            dq.append(now)
+            if len(self._buckets) > 2048:
+                stale = [k for k, v in self._buckets.items() if not v or v[-1] <= cutoff]
+                for k in stale:
+                    self._buckets.pop(k, None)
+            return True, 0
+
+
+def _client_ip(request: Request) -> str:
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _is_https_request(request: Request) -> bool:
+    if os.environ.get("QUYCHENEU_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return proto == "https" or request.url.scheme == "https"
+
+
+_STAGE_LABELS: dict[str, str] = {
+    "s1.guard.input": "🛡️ Đang kiểm tra an toàn đầu vào (Guardrail G1)...",
+    "s1.normalize": "✍️ Đang chuẩn hóa câu hỏi sinh viên...",
+    "s1.memory": "🔗 Đang nối ngữ cảnh hội thoại phiên...",
+    "s1.router": "⚡ Đang phân loại ý định (System 1 Router)...",
+    "s1.score_calc": "🧮 Đang tính toán quy đổi điểm / điều kiện học vụ...",
+    "s1.grade_table": "📊 Đang đối chiếu bảng quy đổi điểm chữ...",
+    "s1.chitchat": "💬 Đang phản hồi nhanh...",
+    "s1.contacts_lookup": "📞 Đang tra cứu danh mục liên hệ công vụ...",
+    "s1.facts_lookup": "⚡ Đang tra cứu nhanh bảng Facts...",
+    "s1.fetch_doc": "📂 Đang tìm tệp văn bản gốc...",
+    "escalate": "🧠 Chuyển sang System 2 Agent tra cứu chuyên sâu...",
+    "s2.plan": "📝 Đang viết lại truy vấn theo thuật ngữ quy chế NEU...",
+    "s2.tool.library_search": "🔎 Đang tìm kiếm trong kho 76 văn bản quy chế...",
+    "s2.tool.vault_search": "🔒 Đang tìm kiếm trong tài liệu cá nhân của phiên...",
+    "s2.tool.search": "🔎 Đang tìm kiếm tổng hợp (Hybrid FTS5 + Vector)...",
+    "s2.tool.facts_lookup": "⚡ Đang đối chiếu bảng Facts bổ trợ...",
+    "s2.tool.graph_lookup": "🕸️ Đang tra cứu Đồ thị tri thức (Knowledge Graph)...",
+    "s2.answer": "✨ Đang tổng hợp câu trả lời kèm trích dẫn...",
+    "s1.guard.grounding": "✅ Đang kiểm chứng bám nguồn (Guardrail G2)...",
+    "s2.retry": "🔄 Đang mở rộng phạm vi tìm kiếm để kiểm chứng lại...",
+    "s1.guard.pii": "🛡️ Đang rà soát bảo vệ dữ liệu cá nhân (Guardrail G3)...",
+}
+
+
 # ---- Runtime state holder ----------------------------------------------------------------------
 class PortalRuntime:
-    """Thread-safe holder around the live `App`, admin auth tokens, and background eval jobs."""
+    """Thread-safe holder around the live `App`, TTL admin tokens, rate limiters, and session cleanup.
+
+    IMPORTANT: `self.lock` is ONLY held briefly for pointer swaps, reload(), and token/config mutations —
+    NEVER held across LLM network calls or concurrent chat requests (SQLite WAL handles concurrent reads).
+    """
 
     def __init__(self, *, demo: bool = True, data_dir: Path | None = None):
         self.demo = demo
         self.override_data_dir = data_dir
         self.lock = threading.RLock()
-        self.admin_tokens: set[str] = set()
+        self.token_ttl_s: float = max(60.0, float(os.environ.get("QUYCHENEU_ADMIN_TOKEN_TTL_HOURS", "12")) * 3600.0)
+        self.session_ttl_hours: float = max(0.01, float(os.environ.get("QUYCHENEU_SESSION_TTL_HOURS", "12")))
+        self.admin_tokens: dict[str, float] = {}  # token -> expires_at (unix epoch)
+        self.login_limiter = _RateLimiter(
+            max_hits=int(os.environ.get("QUYCHENEU_LOGIN_RATE_LIMIT", "10")),
+            window_s=float(os.environ.get("QUYCHENEU_LOGIN_RATE_WINDOW_S", "300")),
+        )
+        self.chat_limiter = _RateLimiter(
+            max_hits=int(os.environ.get("QUYCHENEU_CHAT_RATE_LIMIT", "40")),
+            window_s=float(os.environ.get("QUYCHENEU_CHAT_RATE_WINDOW_S", "60")),
+        )
         self.eval_state: dict[str, Any] = {
             "running": False,
             "started_at": None,
@@ -179,7 +286,9 @@ class PortalRuntime:
             "last_error": None,
         }
         self._app: App | None = None
+        self._stop_cleanup = threading.Event()
         self._init_app()
+        self._start_cleanup_thread()
 
     def _build_settings(self) -> Settings:
         load_dotenv()
@@ -202,24 +311,89 @@ class PortalRuntime:
 
     def _init_app(self) -> None:
         with self.lock:
-            if self._app is not None:
-                self._app.db.close()
+            old_app = self._app
             s = self._build_settings()
             app = build_app(s)
             if not app.db.list_documents() and self.demo and DEMO_DOCS_DIR.exists():
                 load_manifest(DEMO_DOCS_DIR, app)
             self._app = app
+            if old_app is not None:
+                old_app.db.close()
 
     def reload(self) -> None:
         self._init_app()
 
+    def get_app(self) -> App:
+        with self.lock:
+            assert self._app is not None
+            return self._app
+
     @property
     def app(self) -> App:
-        assert self._app is not None
-        return self._app
+        return self.get_app()
+
+    def issue_admin_token(self, ttl_s: float | None = None) -> str:
+        tok = secrets.token_urlsafe(32)
+        exp = time.time() + (self.token_ttl_s if ttl_s is None else ttl_s)
+        with self.lock:
+            self._purge_expired_tokens_locked()
+            self.admin_tokens[tok] = exp
+        return tok
+
+    def _purge_expired_tokens_locked(self) -> None:
+        now = time.time()
+        expired = [t for t, exp in self.admin_tokens.items() if exp <= now]
+        for t in expired:
+            self.admin_tokens.pop(t, None)
 
     def check_admin_token(self, token: str | None) -> bool:
-        return bool(token and token in self.admin_tokens)
+        if not token:
+            return False
+        with self.lock:
+            exp = self.admin_tokens.get(token)
+            if exp is None:
+                return False
+            if exp <= time.time():
+                self.admin_tokens.pop(token, None)
+                return False
+            return True
+
+    def revoke_admin_token(self, token: str | None) -> None:
+        if not token:
+            return
+        with self.lock:
+            self.admin_tokens.pop(token, None)
+
+    def cleanup_orphaned_sessions(self, max_idle_hours: float | None = None) -> dict[str, Any]:
+        ttl_h = self.session_ttl_hours if max_idle_hours is None else max_idle_hours
+        app = self.get_app()
+        stale_sids = app.db.stale_personal_sessions(ttl_h)
+        cleaned_docs = 0
+        for sid in stale_sids:
+            cleaned_docs += app.orchestrator.end_session(sid)
+        if stale_sids:
+            app.db.audit(
+                "orphan_session_cleanup",
+                f"purged {len(stale_sids)} idle session(s) / {cleaned_docs} personal doc(s) (ttl={ttl_h:.2f}h)",
+            )
+        return {
+            "cleaned_sessions": len(stale_sids),
+            "cleaned_docs": cleaned_docs,
+            "session_ids": stale_sids,
+            "ttl_hours": ttl_h,
+        }
+
+    def _start_cleanup_thread(self) -> None:
+        interval_s = max(30.0, float(os.environ.get("QUYCHENEU_CLEANUP_INTERVAL_S", "900")))
+
+        def _loop() -> None:
+            while not self._stop_cleanup.wait(interval_s):
+                try:
+                    self.cleanup_orphaned_sessions()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_loop, daemon=True, name="quycheneu-session-cleanup").start()
 
 
 def _fmt_ts(ts: float | None) -> str:
@@ -240,6 +414,7 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
     runtime = PortalRuntime(demo=demo, data_dir=data_dir)
 
     api = FastAPI(title="Học vụ NEU Portal", version="1.0.0")
+    api.state.runtime = runtime
 
     if STATIC_DIR.exists():
         api.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -282,29 +457,30 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
     # ---- Public / Student Endpoints ------------------------------------------------------------
     @api.get("/api/public/info")
     def public_info() -> dict[str, Any]:
-        with runtime.lock:
-            app = runtime.app
-            docs = app.db.list_documents()
-            pages = app.db.conn.execute("SELECT COUNT(DISTINCT page) FROM chunks").fetchone()[0]
-            cfg = Settings()
-            active_backend = app.settings.llm_backend
-            active_model = getattr(app.orchestrator.reasoner, "model", cfg.llm_model)
-            if active_backend in ("gemini", "groq"):
-                ok_ollama, ollama_msg = True, f"Cloud Free API ({active_backend}: {active_model})"
-            else:
-                ok_ollama, ollama_msg = ollama_status(cfg.llm_model, cfg.ollama_url, timeout=1.0)
-            return {
-                "app_name": "Học vụ NEU Assistant",
-                "total_documents": len(docs),
-                "distinct_pages": pages,
-                "active_backend": active_backend,
-                "configured_backend": cfg.llm_backend,
-                "llm_model": active_model,
-                "ollama_ready": ok_ollama,
-                "ollama_message": ollama_msg,
-                "supported_extensions": sorted(SUPPORTED),
-                "starter_questions": STARTER_QUESTIONS,
-            }
+        app = runtime.get_app()
+        docs = app.db.list_documents()
+        pages = app.db.conn.execute("SELECT COUNT(DISTINCT page) FROM chunks").fetchone()[0]
+        cfg = Settings()
+        active_backend = app.settings.llm_backend
+        active_model = getattr(app.orchestrator.reasoner, "model", cfg.llm_model)
+        if active_backend in ("gemini", "groq"):
+            ok_ollama, ollama_msg = True, f"Cloud Free API ({active_backend}: {active_model})"
+        elif cfg.llm_backend == "extractive":
+            ok_ollama, ollama_msg = True, "Chế độ trích xuất nguyên văn Offline (0 LLM)"
+        else:
+            ok_ollama, ollama_msg = ollama_status(cfg.llm_model, cfg.ollama_url, timeout=1.0)
+        return {
+            "app_name": "Học vụ NEU Assistant",
+            "total_documents": len(docs),
+            "distinct_pages": pages,
+            "active_backend": active_backend,
+            "configured_backend": cfg.llm_backend,
+            "llm_model": active_model,
+            "ollama_ready": ok_ollama,
+            "ollama_message": ollama_msg,
+            "supported_extensions": sorted(SUPPORTED),
+            "starter_questions": STARTER_QUESTIONS,
+        }
 
     @api.get("/api/user/guide")
     def user_guide() -> dict[str, Any]:
@@ -313,25 +489,24 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
             if USER_GUIDE_PATH.exists()
             else "# Hướng dẫn sử dụng\nChưa có nội dung hướng dẫn."
         )
-        with runtime.lock:
-            app = runtime.app
-            docs = app.db.list_documents()
-            status_counts: dict[str, int] = {}
-            for d in docs:
-                st = d["validity_status"] or "active"
-                status_counts[st] = status_counts.get(st, 0) + 1
-            contacts = [
-                {
-                    "unit": c.unit,
-                    "emails": list(c.emails),
-                    "phones": list(c.phones),
-                    "website": c.website,
-                    "address": c.address,
-                    "source": c.source,
-                    "updated_at": c.updated_at,
-                }
-                for c in load_official_contacts()
-            ]
+        app = runtime.get_app()
+        docs = app.db.list_documents()
+        status_counts: dict[str, int] = {}
+        for d in docs:
+            st = d["validity_status"] or "active"
+            status_counts[st] = status_counts.get(st, 0) + 1
+        contacts = [
+            {
+                "unit": c.unit,
+                "emails": list(c.emails),
+                "phones": list(c.phones),
+                "website": c.website,
+                "address": c.address,
+                "source": c.source,
+                "updated_at": c.updated_at,
+            }
+            for c in load_official_contacts()
+        ]
         return {
             "markdown": content,
             "total_documents": len(docs),
@@ -340,72 +515,215 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
             "official_contacts": contacts,
         }
 
+    def _build_chat_response(app: App, ans, session_id: str) -> dict[str, Any]:
+        session_docs = app.db.list_documents(session_id=session_id)
+        docs_by_title = {d["title"]: d for d in session_docs}
+
+        download_url = None
+        download_name = None
+        if ans.attachment and ans.path == "S1":
+            att = Path(ans.attachment)
+            att_ok = att.exists() or (DEMO_DOCS_DIR / "library" / att.name).exists()
+            if att_ok:
+                for d in session_docs:
+                    if Path(d["path"]).name == att.name or d["title"] == att.stem:
+                        qs = f"?session_id={session_id}" if d["kind"] == "personal" else ""
+                        download_url = f"/api/user/docs/{d['id']}/download{qs}"
+                        download_name = att.name
+                        break
+
+        citation_links: list[dict[str, Any]] = []
+        for cite in ans.citations:
+            page_num: int | None = None
+            base_title = cite
+            if " p." in cite:
+                left, right = cite.rsplit(" p.", 1)
+                base_title = left.strip()
+                m_p = re.match(r"(\d+)", right.strip())
+                if m_p:
+                    page_num = int(m_p.group(1))
+            base_title = base_title.removesuffix(" (document)").strip()
+            doc_row = docs_by_title.get(base_title)
+            if doc_row is not None:
+                qs = f"?session_id={session_id}" if doc_row["kind"] == "personal" else ""
+                citation_links.append({
+                    "label": cite,
+                    "doc_id": int(doc_row["id"]),
+                    "page": page_num or 1,
+                    "download_url": f"/api/user/docs/{doc_row['id']}/download{qs}",
+                    "filename": Path(doc_row["path"]).name,
+                })
+            else:
+                citation_links.append({
+                    "label": cite,
+                    "doc_id": None,
+                    "page": page_num,
+                    "download_url": None,
+                    "filename": None,
+                })
+
+        grounding_verdict = next((v for v in ans.guard_verdicts if v.guard == "grounding"), None)
+        grounding_score = round(grounding_verdict.score, 3) if grounding_verdict is not None else None
+
+        return {
+            "text": ans.text,
+            "citations": ans.citations,
+            "citation_links": citation_links,
+            "path": ans.path,
+            "intent": ans.intent,
+            "confidence": round(ans.confidence, 3),
+            "grounding_score": grounding_score,
+            "latency_ms": round(ans.latency_ms, 1),
+            "llm_calls": ans.llm_calls,
+            "trace_id": ans.trace_id,
+            "resolved_question": ans.resolved_question,
+            "version_note": ans.version_note,
+            "download_url": download_url,
+            "download_name": download_name,
+            "steps": [
+                {"name": st.name, "detail": st.detail, "ms": round(st.ms, 1)}
+                for st in ans.trace
+            ],
+        }
+
     @api.post("/api/chat")
-    def student_chat(payload: ChatRequest) -> dict[str, Any]:
+    def student_chat(payload: ChatRequest, request: Request) -> dict[str, Any]:
+        ok_rl, retry_s = runtime.chat_limiter.allow(_client_ip(request))
+        if not ok_rl:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Bạn gửi câu hỏi quá nhanh. Vui lòng chờ {retry_s} giây rồi thử lại.",
+            )
         q = payload.question.strip()
         if not q:
             raise HTTPException(status_code=400, detail="Câu hỏi không được để trống.")
-        with runtime.lock:
-            app = runtime.app
+        # Lock-free execution: snapshot `app` briefly, NEVER hold runtime.lock during LLM calls!
+        app = runtime.get_app()
+        try:
+            ans = app.orchestrator.handle(q, session_id=payload.session_id)
+        except LLMUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return _build_chat_response(app, ans, payload.session_id)
+
+    @api.post("/api/chat/stream")
+    def student_chat_stream(payload: ChatRequest, request: Request) -> StreamingResponse:
+        ok_rl, retry_s = runtime.chat_limiter.allow(_client_ip(request))
+        if not ok_rl:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Bạn gửi câu hỏi quá nhanh. Vui lòng chờ {retry_s} giây rồi thử lại.",
+            )
+        q = payload.question.strip()
+        if not q:
+            raise HTTPException(status_code=400, detail="Câu hỏi không được để trống.")
+
+        app = runtime.get_app()
+        ev_queue: queue.Queue[tuple[str, Any] | None] = queue.Queue()
+
+        def _on_event(phase: str, name: str, detail: str) -> None:
+            if phase == "start":
+                label = _STAGE_LABELS.get(name)
+                if label:
+                    ev_queue.put(("status", {"stage": name, "message": label}))
+
+        def _on_token(delta: str) -> None:
+            if delta:
+                ev_queue.put(("token", {"delta": delta}))
+
+        def _worker() -> None:
             try:
-                ans = app.orchestrator.handle(q, session_id=payload.session_id)
+                ans = app.orchestrator.handle(
+                    q,
+                    session_id=payload.session_id,
+                    on_event=_on_event,
+                    on_token=_on_token,
+                )
+                ev_queue.put(("done", _build_chat_response(app, ans, payload.session_id)))
             except LLMUnavailableError as exc:
-                raise HTTPException(status_code=503, detail=str(exc)) from exc
+                ev_queue.put(("error", {"detail": str(exc)}))
+            except Exception as exc:
+                ev_queue.put(("error", {"detail": f"Lỗi xử lý câu hỏi: {exc}"}))
+            finally:
+                ev_queue.put(None)
 
-            session_docs = app.db.list_documents(session_id=payload.session_id)
-            docs_by_title = {d["title"]: d for d in session_docs}
+        threading.Thread(target=_worker, daemon=True).start()
 
-            download_url = None
-            download_name = None
-            if ans.attachment and ans.path == "S1":
-                att = Path(ans.attachment)
-                att_ok = att.exists() or (DEMO_DOCS_DIR / "library" / att.name).exists()
-                if att_ok:
-                    # Locate matching doc_id so download goes through our safe authenticated endpoint
-                    for d in session_docs:
-                        if Path(d["path"]).name == att.name or d["title"] == att.stem:
-                            qs = f"?session_id={payload.session_id}" if d["kind"] == "personal" else ""
-                            download_url = f"/api/user/docs/{d['id']}/download{qs}"
-                            download_name = att.name
-                            break
+        def _sse_gen():
+            while True:
+                item = ev_queue.get()
+                if item is None:
+                    break
+                ev_type, data = item
+                yield f"event: {ev_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
-            citation_links: list[dict[str, Any]] = []
-            for cite in ans.citations:
-                base_title = cite.rsplit(" p.", 1)[0].removesuffix(" (document)").strip()
-                doc_row = docs_by_title.get(base_title)
-                if doc_row is not None:
-                    qs = f"?session_id={payload.session_id}" if doc_row["kind"] == "personal" else ""
-                    citation_links.append({
-                        "label": cite,
-                        "download_url": f"/api/user/docs/{doc_row['id']}/download{qs}",
-                        "filename": Path(doc_row["path"]).name,
-                    })
-                else:
-                    citation_links.append({"label": cite, "download_url": None, "filename": None})
+        return StreamingResponse(
+            _sse_gen(),
+            media_type="text/event-stream; charset=utf-8",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
-            grounding_verdict = next((v for v in ans.guard_verdicts if v.guard == "grounding"), None)
-            grounding_score = round(grounding_verdict.score, 3) if grounding_verdict is not None else None
+    @api.post("/api/chat/feedback")
+    def student_feedback(payload: FeedbackRequest) -> dict[str, Any]:
+        if payload.rating not in (-1, 1):
+            raise HTTPException(status_code=400, detail="Giá trị đánh giá phải là 1 (👍) hoặc -1 (👎).")
+        app = runtime.get_app()
+        tr = app.db.get_trace(payload.trace_id)
+        q_txt = tr["question"] if tr is not None else ""
+        a_txt = (tr["answer"] if tr is not None and "answer" in tr.keys() else "") or ""
+        fb_id = app.db.add_feedback(
+            payload.trace_id,
+            payload.rating,
+            comment=payload.comment,
+            session_id=payload.session_id,
+            question=q_txt,
+            answer=a_txt,
+        )
+        app.db.audit(
+            "feedback",
+            f"trace={payload.trace_id[:12]} rating={'+1' if payload.rating > 0 else '-1'}"
+            + (f" comment={payload.comment[:60]!r}" if payload.comment.strip() else ""),
+        )
+        return {"ok": True, "id": fb_id, "summary": app.db.feedback_summary()}
 
-            return {
-                "text": ans.text,
-                "citations": ans.citations,
-                "citation_links": citation_links,
-                "path": ans.path,
-                "intent": ans.intent,
-                "confidence": round(ans.confidence, 3),
-                "grounding_score": grounding_score,
-                "latency_ms": round(ans.latency_ms, 1),
-                "llm_calls": ans.llm_calls,
-                "trace_id": ans.trace_id,
-                "resolved_question": ans.resolved_question,
-                "version_note": ans.version_note,
-                "download_url": download_url,
-                "download_name": download_name,
-                "steps": [
-                    {"name": st.name, "detail": st.detail, "ms": round(st.ms, 1)}
-                    for st in ans.trace
-                ],
-            }
+    @api.get("/api/user/docs/{doc_id}/preview")
+    def preview_document_page(
+        doc_id: int,
+        page: int = Query(default=1, ge=1),
+        session_id: str = Query(default=""),
+        q: str = Query(default=""),
+    ) -> dict[str, Any]:
+        app = runtime.get_app()
+        doc = app.db.get_document(doc_id)
+        if doc is None or not doc["active"]:
+            raise HTTPException(status_code=404, detail="Không tìm thấy văn bản.")
+        if doc["kind"] == "personal" and (not session_id or doc["session_id"] != session_id):
+            raise HTTPException(status_code=403, detail="Không có quyền xem trước tài liệu của phiên khác.")
+        total_pages = app.db.get_doc_page_count(doc_id)
+        clamped_page = max(1, min(page, total_pages))
+        rows = app.db.get_page_chunks(doc_id, clamped_page)
+        qs = f"?session_id={session_id}" if doc["kind"] == "personal" else ""
+        return {
+            "doc_id": doc_id,
+            "title": doc["title"],
+            "filename": Path(doc["path"]).name,
+            "doc_number": doc["doc_number"] or "",
+            "effective_date": doc["effective_date"] or "",
+            "audience": doc["audience"] or "Đại học chính quy",
+            "validity_status": doc["validity_status"] or "active",
+            "validity_label": VALIDITY_LABELS.get(doc["validity_status"] or "active", doc["validity_status"] or "active"),
+            "page": clamped_page,
+            "total_pages": total_pages,
+            "download_url": f"/api/user/docs/{doc_id}/download{qs}",
+            "chunks": [
+                {"id": r["id"], "page": r["page"], "topic": r["topic"] or "", "text": r["text"]}
+                for r in rows
+            ],
+            "query": q,
+        }
 
     @api.post("/api/chat/upload")
     async def student_upload_personal(
@@ -454,12 +772,11 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
 
     @api.get("/api/chat/files")
     def student_list_session_files(session_id: str = Query(...)) -> dict[str, Any]:
-        with runtime.lock:
-            rows = runtime.app.db.conn.execute(
-                "SELECT id, title, path, doc_type, created_at FROM documents "
-                "WHERE active = 1 AND kind = 'personal' AND session_id = ? ORDER BY id DESC",
-                (session_id,),
-            ).fetchall()
+        rows = runtime.get_app().db.conn.execute(
+            "SELECT id, title, path, doc_type, created_at FROM documents "
+            "WHERE active = 1 AND kind = 'personal' AND session_id = ? ORDER BY id DESC",
+            (session_id,),
+        ).fetchall()
         return {
             "files": [
                 {
@@ -475,62 +792,65 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
 
     @api.post("/api/chat/reset")
     def student_reset_session(payload: SessionResetRequest) -> dict[str, Any]:
-        with runtime.lock:
-            deactivated = runtime.app.orchestrator.end_session(payload.session_id)
+        deactivated = runtime.get_app().orchestrator.end_session(payload.session_id)
         return {"ok": True, "deactivated_personal_docs": deactivated}
 
     @api.get("/api/user/docs/{doc_id}/download")
     def download_document(doc_id: int, session_id: str = Query(default="")) -> Response:
-        with runtime.lock:
-            app = runtime.app
-            doc = app.db.get_document(doc_id)
-            if doc is None or not doc["active"]:
-                raise HTTPException(status_code=404, detail="Không tìm thấy văn bản.")
-            if doc["kind"] == "personal":
-                if not session_id or doc["session_id"] != session_id:
-                    raise HTTPException(status_code=403, detail="Không có quyền truy cập tài liệu phiên khác.")
-                if not doc["vault_file"]:
-                    raise HTTPException(status_code=404, detail="Tệp đã bị vô hiệu hóa.")
-                data = app.vault.get(doc["vault_file"])
-                fname = f"{doc['title']}{Path(doc['path']).suffix}"
-                return StreamingResponse(
-                    io.BytesIO(data),
-                    media_type="application/octet-stream",
-                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(fname)}"},
-                )
-            p = Path(doc["path"])
-            if not p.exists():
-                fname_fallback = str(doc["path"]).replace("\\", "/").rsplit("/", 1)[-1]
-                candidate = DEMO_DOCS_DIR / "library" / fname_fallback
-                if candidate.exists():
-                    p = candidate
-            if not p.exists():
-                raise HTTPException(status_code=404, detail="Tệp gốc không còn tồn tại trên máy chủ.")
-            return FileResponse(path=str(p), filename=p.name)
+        app = runtime.get_app()
+        doc = app.db.get_document(doc_id)
+        if doc is None or not doc["active"]:
+            raise HTTPException(status_code=404, detail="Không tìm thấy văn bản.")
+        if doc["kind"] == "personal":
+            if not session_id or doc["session_id"] != session_id:
+                raise HTTPException(status_code=403, detail="Không có quyền truy cập tài liệu phiên khác.")
+            if not doc["vault_file"]:
+                raise HTTPException(status_code=404, detail="Tệp đã bị vô hiệu hóa.")
+            data = app.vault.get(doc["vault_file"])
+            fname = f"{doc['title']}{Path(doc['path']).suffix}"
+            return StreamingResponse(
+                io.BytesIO(data),
+                media_type="application/octet-stream",
+                headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(fname)}"},
+            )
+        p = Path(doc["path"])
+        if not p.exists():
+            fname_fallback = str(doc["path"]).replace("\\", "/").rsplit("/", 1)[-1]
+            candidate = DEMO_DOCS_DIR / "library" / fname_fallback
+            if candidate.exists():
+                p = candidate
+        if not p.exists():
+            raise HTTPException(status_code=404, detail="Tệp gốc không còn tồn tại trên máy chủ.")
+        return FileResponse(path=str(p), filename=p.name)
 
     # ---- Admin Authentication ------------------------------------------------------------------
     @api.post("/api/admin/login")
-    def admin_login(payload: AdminLoginRequest, response: Response) -> dict[str, Any]:
+    def admin_login(payload: AdminLoginRequest, request: Request, response: Response) -> dict[str, Any]:
+        ip = _client_ip(request)
+        ok_rl, retry_s = runtime.login_limiter.allow(ip)
+        if not ok_rl:
+            runtime.get_app().db.audit("admin_login_rate_limited", f"blocked brute-force login from ip={ip}")
+            raise HTTPException(
+                status_code=429,
+                detail=f"Quá nhiều lần đăng nhập sai. Vui lòng thử lại sau {retry_s} giây.",
+            )
         expected = Settings().admin_password
         if not hmac.compare_digest(payload.password, expected):
             raise HTTPException(status_code=401, detail="Mật khẩu Quản trị viên không đúng.")
-        token = secrets.token_urlsafe(32)
-        with runtime.lock:
-            runtime.admin_tokens.add(token)
+        token = runtime.issue_admin_token()
         response.set_cookie(
             key=ADMIN_COOKIE,
             value=token,
             httponly=True,
+            secure=_is_https_request(request),
             samesite="lax",
-            max_age=60 * 60 * 12,
+            max_age=int(runtime.token_ttl_s),
         )
-        return {"authenticated": True, "token": token}
+        return {"authenticated": True, "token": token, "ttl_seconds": int(runtime.token_ttl_s)}
 
     @api.post("/api/admin/logout")
     def admin_logout(response: Response, token: str | None = Depends(_extract_token)) -> dict[str, Any]:
-        with runtime.lock:
-            if token:
-                runtime.admin_tokens.discard(token)
+        runtime.revoke_admin_token(token)
         response.delete_cookie(ADMIN_COOKIE)
         return {"authenticated": False}
 
@@ -544,7 +864,21 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
         with runtime.lock:
             app = runtime.app
             cfg = Settings()
-            ok_ollama, ollama_msg = ollama_status(cfg.llm_model, cfg.ollama_url, timeout=1.5)
+            active_backend = app.settings.llm_backend
+            active_model = getattr(app.orchestrator.reasoner, "model", cfg.llm_model)
+            provider_keys = {
+                "groq": bool(resolve_api_key("groq")),
+                "gemini": bool(resolve_api_key("gemini")),
+            }
+            if active_backend in ("gemini", "groq"):
+                ok_llm = True
+                backups = [p.upper() for p, ok in provider_keys.items() if ok and p != active_backend]
+                backup_note = f" · Dự phòng: {', '.join(backups)}" if backups else ""
+                llm_msg = f"Cloud API sẵn sàng ({active_backend}: {active_model}){backup_note}"
+            elif cfg.llm_backend == "ollama":
+                ok_llm, llm_msg = ollama_status(cfg.llm_model, cfg.ollama_url, timeout=1.5)
+            else:
+                ok_llm, llm_msg = True, "Chế độ trích xuất nguyên văn Offline (0 LLM)"
             docs = app.db.list_documents()
             chunks_row = app.db.conn.execute(
                 "SELECT COUNT(*) AS cnt, COUNT(DISTINCT page) AS pages FROM chunks"
@@ -576,11 +910,12 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
             "pillars": {
                 "model": {
                     "configured_backend": cfg.llm_backend,
-                    "active_backend": app.settings.llm_backend,
-                    "llm_model": cfg.llm_model,
+                    "active_backend": active_backend,
+                    "llm_model": active_model,
                     "ollama_url": cfg.ollama_url,
-                    "ollama_ready": ok_ollama,
-                    "ollama_message": ollama_msg,
+                    "ollama_ready": ok_llm,
+                    "ollama_message": llm_msg,
+                    "provider_keys": provider_keys,
                 },
                 "workflow_agent": {
                     "engine": "System 1 (Rules + Facts + Memory) → System 2 (LangGraph Agent)",
@@ -631,16 +966,27 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
                 "tau_grounding": cfg.tau_grounding,
                 "allow_work_emails": cfg.allow_work_emails,
             },
+            "provider_models": PROVIDER_MODELS,
+            "provider_keys": provider_keys,
             "data_dir": str(app.settings.data_dir),
         }
 
     @api.post("/api/admin/settings")
     def admin_update_settings(payload: SettingsUpdateRequest, _: str = Depends(require_admin)) -> dict[str, Any]:
         updates: dict[str, str] = {}
+        target_backend = payload.llm_backend if payload.llm_backend in {"ollama", "gemini", "groq", "extractive"} else Settings().llm_backend
         if payload.llm_backend in {"ollama", "gemini", "groq", "extractive"}:
             updates["QUYCHENEU_LLM"] = payload.llm_backend
-        if payload.llm_model is not None and payload.llm_model.strip():
-            updates["QUYCHENEU_LLM_MODEL"] = payload.llm_model.strip()
+        if payload.llm_model is not None:
+            raw_model = payload.llm_model.strip()
+            if target_backend == "groq":
+                updates["QUYCHENEU_LLM_MODEL"] = _resolve_cloud_model(raw_model, DEFAULT_GROQ_MODEL, provider="groq")
+            elif target_backend == "gemini":
+                updates["QUYCHENEU_LLM_MODEL"] = _resolve_cloud_model(raw_model, DEFAULT_GEMINI_MODEL, provider="gemini")
+            elif target_backend == "extractive":
+                updates["QUYCHENEU_LLM_MODEL"] = "extractive"
+            elif raw_model:
+                updates["QUYCHENEU_LLM_MODEL"] = raw_model
         if payload.ollama_url is not None and payload.ollama_url.strip():
             updates["QUYCHENEU_OLLAMA_URL"] = payload.ollama_url.strip()
         if payload.tau_fast is not None:
@@ -1107,13 +1453,94 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
 
     @api.get("/api/admin/audit")
     def admin_audit(limit: int = Query(default=100, ge=1, le=500), _: str = Depends(require_admin)) -> dict[str, Any]:
-        with runtime.lock:
-            rows = runtime.app.db.audit_log(limit)
+        rows = runtime.get_app().db.audit_log(limit)
         return {
             "events": [
                 {"id": r["id"], "time": _fmt_ts(r["ts"]), "action": r["action"], "detail": r["detail"]}
                 for r in rows
             ]
+        }
+
+    # ---- Admin: Knowledge Gap Analytics & Data Flywheel (👍/👎, IDK, G2-trimmed -> qa.jsonl) ----
+    @api.get("/api/admin/knowledge-gaps")
+    def admin_knowledge_gaps(limit: int = Query(default=60, ge=1, le=200), _: str = Depends(require_admin)) -> dict[str, Any]:
+        app = runtime.get_app()
+        fb_summary = app.db.feedback_summary()
+        gaps = app.db.list_knowledge_gaps(limit=limit)
+        qa_items = _read_jsonl(EVAL_DATA_DIR / "qa.jsonl")
+        existing_qs = {str(it.get("question", "")).strip().lower() for it in qa_items}
+        for g in gaps:
+            g["time"] = _fmt_ts(g["ts"])
+            g["already_in_qa"] = g["question"].strip().lower() in existing_qs
+
+        idk_cnt = sum(1 for g in gaps if "idk" in g["reasons"])
+        g2_cnt = sum(1 for g in gaps if "g2_trimmed" in g["reasons"])
+        down_cnt = sum(1 for g in gaps if "thumbs_down" in g["reasons"])
+        return {
+            "feedback": fb_summary,
+            "counts": {
+                "total_gaps": len(gaps),
+                "thumbs_down": down_cnt,
+                "idk": idk_cnt,
+                "g2_trimmed": g2_cnt,
+            },
+            "gaps": gaps,
+        }
+
+    @api.post("/api/admin/knowledge-gaps/promote")
+    def admin_promote_knowledge_gap(payload: PromoteGapRequest, _: str = Depends(require_admin)) -> dict[str, Any]:
+        qa_file = EVAL_DATA_DIR / "qa.jsonl"
+        items = _read_jsonl(qa_file)
+        q_clean = payload.question.strip()
+        if any(str(it.get("question", "")).strip().lower() == q_clean.lower() for it in items):
+            raise HTTPException(status_code=409, detail="Câu hỏi này đã có trong evals/data/qa.jsonl.")
+
+        item_id = payload.id.strip()
+        if not item_id:
+            existing_ids = {str(it.get("id", "")) for it in items}
+            idx = 1
+            while f"g{idx:02d}" in existing_ids:
+                idx += 1
+            item_id = f"g{idx:02d}"
+        elif any(it.get("id") == item_id for it in items):
+            raise HTTPException(status_code=409, detail=f"Mã câu hỏi '{item_id}' đã tồn tại.")
+
+        entry: dict[str, Any] = {
+            "id": item_id,
+            "split": "dev",
+            "intent": payload.intent.strip() or "explain",
+            "question": q_clean,
+        }
+        if payload.expect_idk:
+            entry["expect_idk"] = True
+        else:
+            entry["expect_contains"] = [x.strip() for x in payload.expect_contains if x.strip()]
+            if payload.expect_source.strip():
+                entry["expect_source"] = payload.expect_source.strip()
+            if payload.reference_answer.strip():
+                entry["reference_answer"] = payload.reference_answer.strip()
+        items.append(entry)
+        qa_file.write_text(
+            "\n".join(json.dumps(it, ensure_ascii=False) for it in items) + "\n",
+            encoding="utf-8",
+        )
+        runtime.get_app().db.audit(
+            "admin_promote_gap",
+            f"promoted trace={payload.trace_id[:12]} -> qa.jsonl id={item_id}",
+        )
+        return {"ok": True, "item": entry, "total": len(items)}
+
+    @api.post("/api/admin/sessions/cleanup")
+    def admin_cleanup_sessions(
+        max_idle_hours: float | None = Query(default=None, ge=0.0),
+        _: str = Depends(require_admin),
+    ) -> dict[str, Any]:
+        res = runtime.cleanup_orphaned_sessions(max_idle_hours=max_idle_hours)
+        active = runtime.get_app().db.list_active_personal_sessions()
+        return {
+            "ok": True,
+            **res,
+            "remaining_active_sessions": len(active),
         }
 
     # ---- Admin: Evals (Read results, Run live eval, Edit qa.jsonl) -----------------------------
@@ -1164,12 +1591,13 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
             })
             try:
                 cfg = Settings()
-                cfg.llm_backend = payload.backend if payload.backend in {"extractive", "ollama"} else "extractive"
+                cfg.llm_backend = payload.backend if payload.backend in {"extractive", "ollama", "groq", "gemini"} else "extractive"
                 run_eval(
                     EVAL_DATA_DIR,
                     cfg,
                     out_dir=EVAL_RESULTS_DIR,
                     use_judge=payload.use_judge,
+                    judge_backend=payload.judge_backend,
                     include_multiturn=payload.include_multiturn,
                     reuse_demo=True,
                 )

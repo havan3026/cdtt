@@ -16,7 +16,7 @@ from quycheneu.decision.base import DecisionEngine
 from quycheneu.decision.facts_match import fact_score, qualifiers_conflict
 from quycheneu.decision.text import norm_set, overlap_f1
 from quycheneu.graph import KnowledgeGraph
-from quycheneu.guardrails import filter_chunks
+from quycheneu.guardrails import filter_chunks, split_answer
 from quycheneu.library import detect_semester
 from quycheneu.llm.base import Reasoner
 from quycheneu.observability import Tracer
@@ -30,12 +30,46 @@ _ABSTENTION_PHRASES = (
     "don't know based on",
     "không thể xác định",
     "không tìm thấy thông tin",
+    "chưa tìm thấy thông tin",
     "không có thông tin",
+    "không có quy định cụ thể",
     "không đề cập",
     "không đủ căn cứ",
+    "chưa đủ căn cứ",
     "không biết",
 )
-MULTI_QUERY_INTENTS = {"compare", "exam_prep", "connect", "other"}
+MULTI_QUERY_INTENTS = {"explain", "compare", "exam_prep", "connect", "other"}
+LOCAL_MULTI_QUERY_INTENTS = {"compare", "exam_prep", "connect"}
+
+
+def _sanitize_planned_queries(question: str, queries: list[str]) -> list[str]:
+    """Guard against LLM query rewriters confusing exam-eligibility / midterm-grade questions with 'hoãn thi'."""
+    from quycheneu.storage.db import strip_accents
+
+    q_asc = strip_accents(question).lower()
+    asks_absence = any(
+        k in q_asc
+        for k in (
+            "hoan thi", "vang thi", "bo thi", "lo thi", "thi bu", "tai nan", "xe tong",
+            "dam xe", "gay chan", "gay tay", "om", "benh", "nhap vien", "cap cuu",
+            "khong di thi duoc", "khong the di thi", "khong thi duoc", "ly do chinh dang",
+        )
+    )
+    asks_eligibility = any(
+        k in q_asc
+        for k in (
+            "giua ky", "giua ki", "qua trinh", "chuyen can", "diem kem", "diem thap", "cam thi",
+            "dieu kien du thi", "dieu kien di thi", "co duoc di thi", "co duoc du thi",
+            "duoc di thi khong", "duoc du thi khong",
+        )
+    )
+    if asks_eligibility and not asks_absence:
+        filtered = [
+            q for q in queries
+            if not any(bad in strip_accents(q).lower() for bad in ("hoan thi", "thi bo sung", "thi bu"))
+        ]
+        return filtered
+    return queries
 
 # System 1 chooses the tools from the intent (no LLM tool-calling: cheaper and predictable on small
 # local models). "search" scopes: library_search = study material, vault_search = personal documents,
@@ -116,20 +150,89 @@ def _norm_nums(text: str) -> set[str]:
     return out
 
 
+def _bigrams(text: str) -> set[tuple[str, str]]:
+    from quycheneu.storage.db import content_tokens_ascii
+
+    toks = content_tokens_ascii(text)
+    return set(zip(toks, toks[1:])) if len(toks) >= 2 else set()
+
+
+def _chunk_support_score(claim: str, ch: Chunk) -> float:
+    """Measure how strongly chunk `ch` supports `claim` (content words + Vietnamese bigrams + numbers)."""
+    from quycheneu.storage.db import strip_accents
+
+    claim_toks = norm_set(claim, drop_generic=True)
+    claim_asc = norm_set(strip_accents(claim), drop_generic=True)
+    if not claim_toks and not claim_asc:
+        return 0.0
+    ch_toks = norm_set(ch.text, drop_generic=True) | norm_set(ch.doc_title.replace("_", " "), drop_generic=True)
+    ch_asc = norm_set(strip_accents(ch.text), drop_generic=True) | norm_set(
+        strip_accents(ch.doc_title.replace("_", " ")), drop_generic=True
+    )
+    cov = len(claim_toks & ch_toks) / max(1, len(claim_toks))
+    cov_asc = len(claim_asc & ch_asc) / max(1, len(claim_asc))
+    word_cov = max(cov, cov_asc)
+
+    c_bi = _bigrams(claim)
+    bi_cov = (len(c_bi & _bigrams(ch.text)) / len(c_bi)) if c_bi else word_cov
+
+    c_nums = _norm_nums(claim)
+    ch_nums = _norm_nums(f"{ch.doc_title} {ch.text}")
+    if c_nums:
+        num_cov = len(c_nums & ch_nums) / len(c_nums)
+        score = 0.50 * word_cov + 0.25 * bi_cov + 0.25 * num_cov
+    else:
+        score = 0.65 * word_cov + 0.35 * bi_cov
+
+    sig_nums = {n for n in c_nums if len(n) >= 2 and "." not in n}
+    title_nums = {n for n in _norm_nums(ch.doc_title) if len(n) >= 2}
+    if sig_nums & title_nums:
+        score += 0.15
+    return score
+
+
 def cited_refs(text: str, chunks: list[Chunk], *, max_fallback: int = 3) -> list[str]:
-    """Return cited source refs `[doc p.X]` from explicit `[1]` tags, or infer the supporting
-    retrieved chunks when a small local LLM answers faithfully in prose without `[n]` markers.
+    """Return cited source refs `[doc p.X]` from explicit `[1]` tags, verifying that each tag
+    actually points to the chunk supporting its sentence (correcting small-LLM index mix-ups
+    like tagging a `[2]` p.13 fact with `[1]` p.12), or infer supporting chunks if tags were omitted.
     Abstention / IDK answers always return `[]`.
     """
     if not chunks or _is_abstention(text):
         return []
 
     refs: list[str] = []
-    for group in _CITE_GROUP.findall(text):
-        for n in re.findall(r"\d+", group):
-            i = int(n) - 1
-            if 0 <= i < len(chunks) and chunks[i].ref not in refs:
-                refs.append(chunks[i].ref)
+    sentences = split_answer(text)
+    for sent in sentences:
+        groups = _CITE_GROUP.findall(sent)
+        if not groups:
+            continue
+        claim = _CITE_GROUP.sub("", sent).strip()
+        # Use full answer when the tagged sentence itself is too short to evaluate reliably
+        eval_text = claim if len(norm_set(claim, drop_generic=True)) >= 3 else _CITE_GROUP.sub("", text).strip()
+        indices: list[int] = []
+        for group in groups:
+            for n in re.findall(r"\d+", group):
+                idx = int(n) - 1
+                if 0 <= idx < len(chunks) and idx not in indices:
+                    indices.append(idx)
+        if not indices:
+            continue
+
+        # Repair small-LLM citation index misattribution (only when cited chunk is weak & another chunk strongly dominates)
+        if len(indices) == 1 and len(chunks) > 1:
+            idx = indices[0]
+            scores = [_chunk_support_score(eval_text, ch) for ch in chunks]
+            cited_sc = scores[idx]
+            best_idx = max(range(len(chunks)), key=lambda i: (scores[i], -i))
+            if best_idx != idx and cited_sc < 0.65 and scores[best_idx] >= max(0.42, cited_sc + 0.18):
+                idx = best_idx
+            if chunks[idx].ref not in refs:
+                refs.append(chunks[idx].ref)
+        else:
+            for idx in indices:
+                if chunks[idx].ref not in refs:
+                    refs.append(chunks[idx].ref)
+
     if refs:
         return refs
 
@@ -181,6 +284,9 @@ class AgentState(TypedDict, total=False):
     history: str
     session_id: str | None
     cohort: int | None
+    on_token: object
+    skip_if_top_ids: tuple[int, ...] | None
+    extra_chunks: list[Chunk] | None
     tracer: Tracer
     search_tool: str
     extra_tools: tuple[str, ...]
@@ -229,10 +335,15 @@ class System2Agent:
 
     def run(self, question: str, tracer: Tracer, *, intent: str = "other", widen: bool = False,
             history: str = "", session_id: str | None = None,
-            cohort: int | None = None) -> Draft:
+            cohort: int | None = None, on_token=None,
+            skip_if_top_ids: tuple[int, ...] | None = None,
+            extra_chunks: list[Chunk] | None = None) -> Draft:
         out = self.graph.invoke({"question": question, "intent": intent, "widen": widen,
                                  "history": history, "session_id": session_id,
-                                 "cohort": cohort, "tracer": tracer})
+                                 "cohort": cohort, "on_token": on_token,
+                                 "skip_if_top_ids": skip_if_top_ids,
+                                 "extra_chunks": extra_chunks,
+                                 "tracer": tracer})
         chunks, text = out["chunks"], out["text"]
         return Draft(text=text, chunks=chunks, citations=cited_refs(text, chunks), verdicts=out["verdicts"])
 
@@ -242,16 +353,26 @@ class System2Agent:
 
         question, intent, widen = s["question"], s["intent"], s["widen"]
         with s["tracer"].span("s2.plan") as span:
-            # System 1 decides whether planning is worth an LLM call: only multi-part questions need it,
-            # and cohort comparisons (e.g. K60 vs K66) already retrieve per-cohort directly in `_act`.
-            if intent in MULTI_QUERY_INTENTS and len(detect_cohorts(question)) <= 1:
-                queries = self.reasoner.plan_queries(question)
+            # System 1 decides whether planning is worth an LLM call:
+            # - Never waste an extra `plan_queries` LLM call during `s2.retry` (`widen=True`).
+            # - Cohort comparisons (e.g. K60 vs K66) already retrieve per-cohort directly in `_act`.
+            # - For local Ollama small models (e.g. 3B on CPU), only plan genuinely multi-part intents
+            #   (compare/exam_prep/connect) to cut latency in half and avoid 3B query hallucination on single-topic explain.
+            allowed_intents = (
+                LOCAL_MULTI_QUERY_INTENTS
+                if getattr(self.reasoner, "name", "") == "ollama"
+                else MULTI_QUERY_INTENTS
+            )
+            if not widen and intent in allowed_intents and len(detect_cohorts(question)) <= 1:
+                queries = _sanitize_planned_queries(question, self.reasoner.plan_queries(question))
                 if question not in queries:
                     queries.append(question)
             else:
                 queries = [question]
             span["detail"] = " | ".join(queries)
         search_tool, extra_tools = TOOL_PLANS.get(intent, TOOL_PLANS["other"]) if self.use_tools else ("search", ())
+        if search_tool == "vault_search" and not widen and not self.db.has_personal_docs(s.get("session_id")):
+            search_tool = "search"
         # personal documents have no course, so the vault search scopes by semester only
         course = None if search_tool == "vault_search" else detect_course(question, self.db.courses())
         filters = {} if widen else {"course": course, "semester": detect_semester(question),
@@ -284,13 +405,25 @@ class System2Agent:
                     pool.setdefault(c.id, c)
             return {"pool": pool}
 
+        hit_counts: dict[int, int] = {}
         for q in s["queries"]:
             c_label = f"{scope}, cohort=K{cohort}" if cohort else scope
             with s["tracer"].span(f"s2.tool.{tool}", query=q, **filters) as span:
                 hits = self.db.search(q, k=s["k"], session_id=session_id, cohort=cohort, **filters)
                 span["detail"] = f"'{q}' [{c_label}] → {len(hits)} hits"
             for c in hits:
-                pool.setdefault(c.id, c)
+                hit_counts[c.id] = hit_counts.get(c.id, 0) + 1
+                if c.id not in pool or c.score > pool[c.id].score:
+                    pool[c.id] = c
+        # Reward chunks independently confirmed by multiple rewritten queries (without mutating cached objects)
+        for cid, count in hit_counts.items():
+            if count > 1 and cid in pool:
+                ch = pool[cid]
+                pool[cid] = Chunk(
+                    id=ch.id, doc_id=ch.doc_id, doc_title=ch.doc_title, page=ch.page,
+                    text=ch.text, course=ch.course, kind=ch.kind,
+                    score=ch.score + min(2, count - 1) * 8.0, topic=ch.topic, label=ch.label,
+                )
         return {"pool": pool}
 
     def _decide(self, s: AgentState) -> str:
@@ -312,7 +445,7 @@ class System2Agent:
         cohorts = [cohort] if cohort is not None else detect_cohorts(s["question"])
         if "facts_lookup" in s["extra_tools"] and not (any(c < 63 for c in cohorts) or len(cohorts) > 1):
             with s["tracer"].span("s2.tool.facts_lookup") as span:
-                facts = top_facts(s["question"], self.db.all_facts(session_id=session_id))
+                facts = top_facts(s["question"], self.db.all_facts(session_id=session_id), n=2, min_score=0.50)
                 chunks = [Chunk(id=-100 - i, doc_id=f.doc_id, doc_title=f.doc_title, page=f.page,
                                 text=f"{f.attribute}: {f.value}", kind="personal")
                           for i, f in enumerate(facts)] + chunks
@@ -331,6 +464,8 @@ class System2Agent:
                                       else "knowledge graph") for i, f in enumerate(facts, 1)]
                 chunks = graph_chunks + chunks
                 span["detail"] = f"{len(facts)} fact(s): " + " | ".join(f.text[:80] for f in facts)
+        if s.get("extra_chunks"):
+            chunks = list(s["extra_chunks"]) + chunks
         return {"chunks": chunks}
 
     def _guard(self, s: AgentState) -> AgentState:
@@ -342,12 +477,28 @@ class System2Agent:
         return {"chunks": chunks, "verdicts": [*s["verdicts"], verdict]}
 
     def _answer(self, s: AgentState) -> AgentState:
+        from quycheneu.guardrails import IDK
+
         history = s.get("history", "")
+        on_token = s.get("on_token")
+        skip_ids = s.get("skip_if_top_ids")
         with s["tracer"].span("s2.answer", sources=len(s["chunks"])) as span:
+            if skip_ids is not None:
+                doc_ids = tuple(c.id for c in s["chunks"] if c.id > -100)[: len(skip_ids)]
+                if doc_ids and doc_ids == skip_ids:
+                    span["detail"] = "skipped redundant LLM call (same top sources)"
+                    return {"text": IDK}
+            kwargs: dict = {}
             if history:
-                text = self.reasoner.answer(s["question"], s["chunks"], history=history)
-            else:
-                text = self.reasoner.answer(s["question"], s["chunks"])
+                kwargs["history"] = history
+            if on_token is not None:
+                kwargs["on_token"] = on_token
+            try:
+                text = self.reasoner.answer(s["question"], s["chunks"], **kwargs)
+            except TypeError:
+                # Backward compatibility for custom/mock reasoners that don't accept `on_token`
+                kwargs.pop("on_token", None)
+                text = self.reasoner.answer(s["question"], s["chunks"], **kwargs)
             fallback = getattr(self.reasoner, "last_fallback", "")
             span["detail"] = (
                 f"{len(s['chunks'])} sources"

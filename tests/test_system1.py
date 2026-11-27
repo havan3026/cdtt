@@ -207,6 +207,24 @@ def test_student_shorthand_and_audience_ranking() -> None:
     assert any("qd_712" in c.doc_title.lower() and c.page == 13 for c in grade_hits[:3]), (
         f"Expected QD_712 p.13 in top 3 for letter grade query, got {[(c.doc_title, c.page) for c in grade_hits]}"
     )
+
+    # Cloud & local chunk trimming must NEVER truncate the 4th row (Bậc 4 / IELTS 5.5) of QD_712 p.20
+    from quycheneu.llm.cloud import _trim_cloud_chunks
+
+    ielts_hits = app.db.search(
+        "Chương trình chính quy học bằng tiếng Việt cần chuẩn đầu ra ngoại ngữ bậc nào, tương đương IELTS bao nhiêu?",
+        k=5,
+    )
+    trimmed_ielts = _trim_cloud_chunks(ielts_hits)
+    qd712_p20 = [c for c in trimmed_ielts if "qd_712" in c.doc_title.lower() and c.page == 20]
+    assert qd712_p20 and "5.5" in qd712_p20[0].text and "Bậc 4" in qd712_p20[0].text, (
+        f"QD_712 p.20 was truncated! Got: {qd712_p20[0].text if qd712_p20 else 'missing'}"
+    )
+    a_ielts = app.orchestrator.handle(
+        "Chương trình chính quy học bằng tiếng Việt cần chuẩn đầu ra ngoại ngữ bậc nào, tương đương IELTS bao nhiêu?"
+    )
+    assert a_ielts.path == "S1" and "Bậc 4" in a_ielts.text and "5.5" in a_ielts.text and "6.5" not in a_ielts.text
+    assert any("QD_712" in c and "p.20" in c for c in a_ielts.citations)
     app.db.close()
 
 

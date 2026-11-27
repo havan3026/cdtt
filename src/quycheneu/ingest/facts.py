@@ -268,6 +268,65 @@ _REG_RULES: list[tuple[re.Pattern[str], str, callable]] = [
             f"sinh viên liên hệ Phòng Tài chính - Kế toán (tckt@neu.edu.vn)"
         ),
     ),
+    # 20. Chuẩn đầu ra ngoại ngữ theo từng chương trình (Điều 19, QĐ 712/QĐ-ĐHKTQD p.20)
+    (
+        re.compile(
+            r"Chương trình chính quy\s*\(học bằng Tiếng Việt\)\s*;\s*Khung NLNNVN:\s*(Bậc\s*4)\s*;\s*"
+            r"Chứng chỉ quốc tế tiếng Anh:\s*(5[.,]5)",
+            _I,
+        ),
+        "Chương trình chính quy học bằng tiếng Việt cần chuẩn đầu ra ngoại ngữ bậc nào tương đương IELTS bao nhiêu",
+        lambda m: (
+            f"{m.group(1)} theo Khung năng lực ngoại ngữ 6 bậc dùng cho Việt Nam (Khung NLNNVN), "
+            f"tương đương IELTS {m.group(2)} trở lên (Điều 19 QĐ 712/QĐ-ĐHKTQD)"
+        ),
+    ),
+    (
+        re.compile(
+            r"Chương trình chất lượng cao,\s*POHE và các chương trình học bằng tiếng Anh\s*;\s*"
+            r"Khung NLNNVN:\s*(Bậc\s*4)\s*;\s*Chứng chỉ quốc tế tiếng Anh:\s*(6[.,]0)",
+            _I,
+        ),
+        "Chương trình chất lượng cao CLC POHE và chương trình học bằng tiếng Anh cần chuẩn đầu ra ngoại ngữ bậc nào tương đương IELTS bao nhiêu",
+        lambda m: (
+            f"{m.group(1)} theo Khung NLNNVN, tương đương IELTS {m.group(2)} trở lên (Điều 19 QĐ 712/QĐ-ĐHKTQD)"
+        ),
+    ),
+    (
+        re.compile(
+            r"Chương trình tiên tiến\s*;\s*Khung NLNNVN:\s*(Bậc\s*5)\s*;\s*Chứng chỉ quốc tế tiếng Anh:\s*(6[.,]5)",
+            _I,
+        ),
+        "Chương trình tiên tiến AEP cần chuẩn đầu ra ngoại ngữ bậc nào tương đương IELTS bao nhiêu",
+        lambda m: (
+            f"{m.group(1)} theo Khung NLNNVN, tương đương IELTS {m.group(2)} trở lên (Điều 19 QĐ 712/QĐ-ĐHKTQD)"
+        ),
+    ),
+    (
+        re.compile(
+            r"Ngành/chương trình đào tạo:\s*Ngôn ngữ Anh\s*;\s*Khung NLNNVN:\s*(Bậc\s*5)\s*;\s*"
+            r"Chứng chỉ quốc tế tiếng Anh:\s*(6[.,]5)",
+            _I,
+        ),
+        "Ngành Ngôn ngữ Anh cần chuẩn đầu ra ngoại ngữ bậc nào tương đương IELTS bao nhiêu",
+        lambda m: (
+            f"{m.group(1)} theo Khung NLNNVN, tương đương IELTS {m.group(2)} trở lên (Điều 19 QĐ 712/QĐ-ĐHKTQD)"
+        ),
+    ),
+    # 21. Giới hạn mức điểm tối đa khi học lại / học cải thiện / thi cải thiện điểm (Điều 13, QĐ 712/QĐ-ĐHKTQD p.14)
+    (
+        re.compile(
+            r"đạt điểm\s+(D,\s*D\+)\s+để cải thiện điểm trung bình tích lũy.{0,220}?"
+            r"chỉ giới hạn ở mức điểm\s+(C\+)",
+            _I,
+        ),
+        "Điểm học cải thiện thi cải thiện học lại tối đa bao nhiêu giới hạn ở mức nào",
+        lambda m: (
+            f"Chỉ giới hạn tối đa ở mức điểm {m.group(2)} (tương đương 2,5 thang điểm 4 / 6,5–6,9 thang điểm 10), "
+            f"áp dụng cho học phần đạt điểm {m.group(1)} đăng ký cải thiện điểm (và học lại điểm F), "
+            f"đồng thời được bảo lưu điểm lần trước nếu điểm thi lần sau thấp hơn (Điều 13 QĐ 712/QĐ-ĐHKTQD)"
+        ),
+    ),
 ]
 
 

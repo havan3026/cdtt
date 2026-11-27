@@ -16,15 +16,18 @@ models on first use: an NLI cross-encoder and a sentence-embedding model.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from functools import lru_cache
 
 from quycheneu.decision.text import norm_set
+from quycheneu.storage.db import is_diacritic_sparse, strip_accents
+from quycheneu.storage.vectors import DEFAULT_EMBED_MODEL, format_for_embed
 from quycheneu.types import Decision
 
-NLI_MODEL = "cross-encoder/nli-deberta-v3-xsmall"
-EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+NLI_MODEL = os.environ.get("QUYCHENEU_NLI_MODEL", "MoritzLaurer/mDeBERTa-v3-base-mnli-xnli")
+EMBED_MODEL = DEFAULT_EMBED_MODEL
 RULES = ("lexical", "nli", "embedding", "hybrid", "combined")
 DEFAULT_THRESHOLDS = {"lexical": 0.6, "nli": 0.5, "embedding": 0.6, "hybrid": 0.6, "hybrid_contradiction": 0.5,
                       "combined": 0.7, "combined_lexical": 0.7}
@@ -44,6 +47,13 @@ def resolve_rule(rule: str) -> str:
 
 _BOUNDARY = re.compile(r"[.!?]\s+")
 _LIST_NUMBER = re.compile(r"(?:^|\s)\d{1,2}$")  # "2." in "… (3 papers) 2. Paging" is a list marker
+# Vietnamese & English academic/administrative title abbreviations that end with a dot followed by a space
+# (e.g. "ThS. Lê Hà", "TS. Nguyễn Văn A", "PGS.TS. Phạm Hồng Chương") — must NEVER split a sentence!
+_ABBREV_END = re.compile(
+    r"(?:^|[\s(/\-:,;])(?:Th\.?S|TS|PGS|GS|PGS\.TS|GS\.TS|CN|KS|BS|DS|KTS|ThS\.BS|"
+    r"Mr|Mrs|Ms|Dr|Prof|TP|STT|QĐ|ĐH|CĐ|TT)$",
+    re.IGNORECASE,
+)
 
 
 class MissingModelDependencyError(RuntimeError):
@@ -51,12 +61,13 @@ class MissingModelDependencyError(RuntimeError):
 
 
 def sentence_spans(text: str) -> list[str]:
-    """Split into sentences: one per line, then at . ! ? — but not after a list number like "2."."""
+    """Split into sentences: one per line, then at . ! ? — never after list markers or title abbreviations like 'ThS.'."""
     out: list[str] = []
     for line in text.splitlines():
         start = 0
         for m in _BOUNDARY.finditer(line):
-            if _LIST_NUMBER.search(line[start:m.start()]):
+            prefix = line[start:m.start()]
+            if m.group(0).startswith(".") and (_LIST_NUMBER.search(prefix) or _ABBREV_END.search(prefix)):
                 continue
             out.append(line[start:m.end()].strip())
             start = m.end()
@@ -102,7 +113,13 @@ def lexical_coverage(claim: str, evidence: list[str]) -> float:
         e_nums = {_norm_num_val(m) for m in _ANY_NUM.findall(ev_joined)}
         if not (c_nums <= e_nums):
             return 0.0
-    return len(claim_toks & norm_set(ev_joined)) / len(claim_toks)
+    cov = len(claim_toks & norm_set(ev_joined)) / len(claim_toks)
+    if is_diacritic_sparse(claim):
+        ascii_conn = {strip_accents(t)[:5] for t in _VI_CONNECTIVES}
+        c_asc = norm_set(strip_accents(claim)) - ascii_conn
+        if c_asc:
+            cov = max(cov, len(c_asc & norm_set(strip_accents(ev_joined))) / len(c_asc))
+    return cov
 
 
 @lru_cache(maxsize=2)
@@ -140,13 +157,13 @@ def nli_signals(claims: list[str], evidence: list[str], model: str = NLI_MODEL) 
 
 
 def embedding_similarity(claims: list[str], evidence: list[str], model: str = EMBED_MODEL) -> list[float]:
-    """Per claim: cosine similarity to the most similar evidence sentence."""
+    """Per claim: cosine similarity to the most similar evidence sentence (multilingual/Vietnamese-aware)."""
     sentences = [s for e in evidence for s in split_sentences(e)]
     if not claims or not sentences:
         return [0.0 for _ in claims]
     emb = _embedder(model)
-    c = emb.encode(claims, normalize_embeddings=True, show_progress_bar=False)
-    s = emb.encode(sentences, normalize_embeddings=True, show_progress_bar=False)
+    c = emb.encode(format_for_embed(claims, model, is_query=True), normalize_embeddings=True, show_progress_bar=False)
+    s = emb.encode(format_for_embed(sentences, model, is_query=False), normalize_embeddings=True, show_progress_bar=False)
     return [float(x) for x in (c @ s.T).max(axis=1)]
 
 

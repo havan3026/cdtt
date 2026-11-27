@@ -61,6 +61,35 @@ def _env(name: str, default: str) -> str:
     return os.environ.get(f"QUYCHENEU_{name}", default)
 
 
+def resolve_api_key(backend: str, explicit: str = "") -> str:
+    """Resolve the matching Cloud API key for `backend` without mixing Groq and Gemini keys.
+
+    Supports both:
+    - Separate provider variables: `GROQ_API_KEY` + `GEMINI_API_KEY`
+    - Primary + backup style: `QUYCHENEU_API_KEY` (e.g. Groq `gsk_...`) + `GEMINI_API_KEY` (`AIza...`)
+    """
+    if explicit and explicit.strip():
+        return explicit.strip()
+    b = (backend or "").strip().lower()
+    q_key = (os.environ.get("QUYCHENEU_API_KEY") or "").strip()
+    groq_key = (os.environ.get("GROQ_API_KEY") or "").strip()
+    gemini_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+
+    if b == "groq":
+        if groq_key:
+            return groq_key
+        if q_key and not q_key.startswith("AIza"):
+            return q_key
+        return ""
+    if b == "gemini":
+        if gemini_key:
+            return gemini_key
+        if q_key and not q_key.startswith("gsk_"):
+            return q_key
+        return ""
+    return q_key or groq_key or gemini_key
+
+
 HOME = REPO_ROOT / ".quycheneu"  # where your data lives by default
 DEMO_DIR = HOME / "demo"         # the NEU demo regulation corpus
 DEMO_PASSPHRASE = "demo"         # demo data is public regulations, so a fixed passphrase is fine
@@ -72,14 +101,7 @@ class Settings:
     # LLM used by System 2: "ollama" (local), "gemini" / "groq" (free cloud API), or "extractive" (offline).
     llm_backend: str = field(default_factory=lambda: _env("LLM", "ollama"))
     llm_model: str = field(default_factory=lambda: _env("LLM_MODEL", "qwen2.5:3b"))
-    llm_api_key: str = field(
-        default_factory=lambda: (
-            os.environ.get("QUYCHENEU_API_KEY")
-            or os.environ.get("GEMINI_API_KEY")
-            or os.environ.get("GROQ_API_KEY")
-            or ""
-        ).strip()
-    )
+    llm_api_key: str = ""
     ollama_url: str = field(default_factory=lambda: _env("OLLAMA_URL", "http://localhost:11434"))
     # System 1 engine: "rules" (zero-dependency baseline). More engines are pluggable (see decision/).
     s1_engine: str = field(default_factory=lambda: _env("S1_ENGINE", "rules"))
@@ -88,6 +110,11 @@ class Settings:
     # G2 grounding check. auto = combined (lexical OR embedding) if the ml extra is
     # installed, else lexical. Also: lexical | combined | embedding | nli | hybrid.
     grounding: str = field(default_factory=lambda: _env("GROUNDING", "auto"))
+    # Hybrid Search: "auto" (uses dense vectors when built/available), "on" (auto-build), or "off" (dual FTS5 only).
+    hybrid_search: str = field(default_factory=lambda: _env("HYBRID_SEARCH", "auto"))
+    # Multilingual Vietnamese-capable ML models (used by Hybrid Search, G2 grounding, and learned routers)
+    embed_model: str = field(default_factory=lambda: _env("EMBED_MODEL", "intfloat/multilingual-e5-small"))
+    nli_model: str = field(default_factory=lambda: _env("NLI_MODEL", "MoritzLaurer/mDeBERTa-v3-base-mnli-xnli"))
     # Threshold for the rule; empty = the rule's default (lexical 0.6, embedding 0.6, nli 0.5).
     grounding_threshold: float | None = field(
         default_factory=lambda: float(_env("GROUNDING_THRESHOLD", "")) if _env("GROUNDING_THRESHOLD", "") else None)
@@ -107,6 +134,9 @@ class Settings:
     allow_work_emails: bool = field(default_factory=lambda: _env("ALLOW_WORK_EMAILS", "1") not in ("0", "false", "no"))
     # Admin portal password for the web dashboard (override via QUYCHENEU_ADMIN_PASSWORD in .env)
     admin_password: str = field(default_factory=lambda: _env("ADMIN_PASSWORD", "admin123"))
+
+    def __post_init__(self) -> None:
+        self.llm_api_key = resolve_api_key(self.llm_backend, self.llm_api_key)
 
     @property
     def db_path(self) -> Path:

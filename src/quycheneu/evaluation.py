@@ -111,7 +111,8 @@ def _eval_multiturn(orch, items: list[dict], cfg: dict, judge: LLMJudge | None) 
         mt_scores.append(ok)
         mt_rows.append({
             "id": item["id"], "kind": "multiturn", "session": sess_name, "turn": item.get("turn", 1),
-            "ok": ok, "content_score": sc["content_score"], "cited": sc["cited"],
+            "ok": ok, "content_score": sc["content_score"], "judge_score": sc["judge_score"],
+            "judge_reason": sc["judge_reason"], "cited": sc["cited"],
             "followup_ok": followup_ok, "note_ok": note_ok, "path": a.path,
             "resolved_question": a.resolved_question, "answer": a.text[:240], "citations": a.citations,
         })
@@ -122,6 +123,7 @@ def _eval_multiturn(orch, items: list[dict], cfg: dict, judge: LLMJudge | None) 
 def run_eval(data_dir: Path, settings: Settings | None = None, systems: list[str] | None = None,
              out_dir: Path | None = None, split: str = "all", *,
              use_judge: bool = False, judge_model: str | None = None,
+             judge_backend: str = "auto",
              include_multiturn: bool = True, reuse_demo: bool = False) -> list[SystemResult]:
     data_dir = Path(data_dir)
     qa = load_split(data_dir / "qa.jsonl", split)
@@ -130,7 +132,11 @@ def run_eval(data_dir: Path, settings: Settings | None = None, systems: list[str
     multiturn = read_jsonl(mt_path) if (include_multiturn and mt_path.exists()) else []
 
     s_eff = settings or Settings()
-    judge = LLMJudge(model=judge_model or s_eff.llm_model, url=s_eff.ollama_url) if use_judge else None
+    effective_judge_model = judge_model or (s_eff.llm_model if judge_backend == "ollama" else None)
+    judge = (
+        LLMJudge(model=effective_judge_model, url=s_eff.ollama_url, backend=judge_backend)
+        if use_judge else None
+    )
     results: list[SystemResult] = []
 
     with eval_app(data_dir, s_eff, reuse_demo=reuse_demo) as app:

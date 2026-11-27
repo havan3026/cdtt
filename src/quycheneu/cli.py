@@ -1,11 +1,12 @@
 """Command-line interface.
 
-    quycheneu ui --demo              mở giao diện web với bộ 42 văn bản Quy chế Học vụ NEU
+    quycheneu ui --demo              mở giao diện web với bộ 76 văn bản Quy chế Học vụ NEU
     quycheneu ui                     mở giao diện web với thư viện tài liệu của bạn
     quycheneu add <files/folders>    nạp file hoặc thư mục tài liệu
     quycheneu ask "question"         hỏi trực tiếp từ terminal
     quycheneu docs | facts | audit   xem danh sách văn bản, bảng facts, nhật ký kiểm toán
     quycheneu traces | trace <id>    xem lịch sử truy vết chi tiết từng bước xử lý
+    quycheneu index-vectors --demo   tạo chỉ mục vector tiếng Việt cho Hybrid Search (BM25 + Dense + RRF)
     quycheneu eval                   chạy bộ đánh giá Học vụ NEU
     quycheneu experiment list|run    chạy thí nghiệm lặp lại được (experiments/configs/)
 """
@@ -156,7 +157,7 @@ def _start_public_tunnel(port: int) -> subprocess.Popen | None:
 
 def cmd_web(args: argparse.Namespace) -> int:
     if importlib.util.find_spec("fastapi") is None or importlib.util.find_spec("uvicorn") is None:
-        print("FastAPI/Uvicorn is not installed. Run:  pip install -e \".[ui]\"")
+        print("FastAPI/Uvicorn is not installed. Run:  pip install -e \".[web]\"")
         return 1
     use_demo = bool(args.demo)
     if not use_demo:
@@ -462,6 +463,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             out_dir=Path(args.out),
             use_judge=args.judge,
             judge_model=args.judge_model,
+            judge_backend=args.judge_backend,
             include_multiturn=not args.no_multiturn,
             reuse_demo=args.reuse_demo,
         )
@@ -481,8 +483,26 @@ def cmd_train_router(args: argparse.Namespace) -> int:
     print(f"Training the embedding router on {len(questions)} labelled questions ({args.model}) ...")
     router = EmbeddingRouter(model=args.model).fit(questions, labels)
     path = router.save(default_model_path())
-    print(f"✓ Saved to {path} (temperature {router.temperature}). Use it with: export QUYCHENEU_S1_ENGINE=embedding")
+    print(f"✓ Saved to {path} (temperature {router.temperature}). Use it with: export QUYCHENEU_S1_ENGINE=cascade")
     return 0
+
+
+def cmd_index_vectors(args: argparse.Namespace) -> int:
+    if args.model:
+        os.environ["QUYCHENEU_EMBED_MODEL"] = args.model
+    app = _app(args)
+    try:
+        if not app.db.vector_index.is_available():
+            print('Chưa cài đặt model vector cục bộ. Chạy:  pip install -e ".[ml]"')
+            return 1
+        print(f"Đang lập chỉ mục vector ({app.db.vector_index.model}) cho Hybrid Search (BM25 + Dense + RRF) ...")
+        added = app.db.build_vector_index(batch_size=args.batch_size)
+        total = app.db.vector_index.indexed_count()
+        print(f"✓ Đã mã hóa thêm {added} chunk (tổng {total} vector trong chunk_embeddings).")
+        print("  Hybrid Search sẽ tự động kích hoạt khi truy vấn (QUYCHENEU_HYBRID_SEARCH=auto|on).")
+        return 0
+    finally:
+        app.db.close()
 
 
 def cmd_experiment(args: argparse.Namespace) -> int:
@@ -528,7 +548,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="New here? Run:  quycheneu ui --demo")
     sub = parser.add_subparsers(dest="command", required=True, metavar="command")
     demo_flag = argparse.ArgumentParser(add_help=False)
-    demo_flag.add_argument("--demo", action="store_true", help="dùng bộ dữ liệu mẫu 42 văn bản Quy chế Học vụ NEU")
+    demo_flag.add_argument("--demo", action="store_true", help="dùng bộ dữ liệu mẫu 76 văn bản Quy chế Học vụ NEU")
 
     p = sub.add_parser("web", parents=[demo_flag], help="mở Cổng Web Học vụ NEU đầy đủ (Sinh viên + Admin Dashboard)")
     p.add_argument("--host", default="127.0.0.1")
@@ -593,12 +613,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("trace_id", help="trace id (or its first characters)")
     p.set_defaults(func=cmd_trace)
 
-    p = sub.add_parser("demo", help="nạp bộ dữ liệu mẫu 42 văn bản Quy chế Học vụ NEU")
+    p = sub.add_parser("demo", help="nạp bộ dữ liệu mẫu 76 văn bản Quy chế Học vụ NEU")
     p.add_argument("--reset", action="store_true", help="xóa và tạo lại thư viện mẫu từ đầu")
     p.set_defaults(func=cmd_demo)
 
+    from quycheneu.storage.vectors import DEFAULT_EMBED_MODEL
+
+    p = sub.add_parser("index-vectors", parents=[demo_flag],
+                       help="tạo chỉ mục dense vector tiếng Việt cho Hybrid Search (cần gói ml)")
+    p.add_argument("--model", default=DEFAULT_EMBED_MODEL, help="sentence-transformers embedding model")
+    p.add_argument("--batch-size", type=int, default=32, help="batch size khi mã hóa chunk")
+    p.set_defaults(func=cmd_index_vectors)
+
     p = sub.add_parser("train-router", help="train the learned System-1 router (needs the ml extra)")
-    p.add_argument("--model", default="sentence-transformers/all-MiniLM-L6-v2", help="sentence-transformers model")
+    p.add_argument("--model", default=DEFAULT_EMBED_MODEL, help="sentence-transformers model")
     p.add_argument("--data", default=str(EVAL_DATA))
     p.set_defaults(func=cmd_train_router)
 
@@ -611,8 +639,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--data", default=str(EVAL_DATA))
     p.add_argument("--out", default="evals/results")
     p.add_argument("--systems", nargs="*", help="subset of: plain_rag s2_only s1_s2_ours ours_no_guards")
-    p.add_argument("--judge", action="store_true", help="enable LLM-as-a-Judge semantic scoring via Ollama")
-    p.add_argument("--judge-model", help="Ollama model used as semantic judge (default: Settings.llm_model)")
+    p.add_argument("--judge", action="store_true", help="enable independent LLM-as-a-Judge semantic scoring")
+    p.add_argument("--judge-backend", choices=["auto", "groq", "gemini", "ollama"], default="auto",
+                   help="judge provider: auto (prefers Groq/Gemini if API key set, else Ollama), groq, gemini, or ollama")
+    p.add_argument("--judge-model", help="model name for the semantic judge (defaults to provider default)")
     p.add_argument("--no-multiturn", action="store_true", help="skip multiturn.jsonl Short-term Memory eval")
     p.add_argument("--reuse-demo", action="store_true", help="evaluate directly on existing .quycheneu/demo DB")
     p.set_defaults(func=cmd_eval)

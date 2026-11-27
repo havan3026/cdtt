@@ -10,6 +10,7 @@
     "s1_engine": "rules"
   },
   "params": {
-    "bins": 10
+    "bins": 10,
+    "router_file": "router.jsonl"
   }
 }

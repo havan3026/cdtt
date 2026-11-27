@@ -131,13 +131,14 @@ _SUBJECT_ANCHOR = re.compile(
     r"kỳ thi|lịch thi|phòng thi|hoãn thi|thi bổ sung|thi phụ|thi lại|cấm thi|dự thi|phúc khảo|đình chỉ|"
     r"lecture|seminar|toefl|ielts|toeic|aptis|vstep|acca|ects|mos|ic3|turnitin|"
     r"chuyển trường|chuyển ngành|chuyển đổi|công nhận kết quả|bảo lưu|nghỉ học|tạm dừng|thôi học|đuổi học|tiếp nhận|"
+    r"thai sản|mang thai|có bầu|bầu bí|đẻ con|đi đẻ|sinh con|tai nạn|xe tông|đâm xe|nằm viện|nhập viện|điều trị dài ngày|"
     r"văn bằng|bằng tốt nghiệp|bảng điểm|giấy chứng nhận|một cửa|cửa số 10|mật khẩu|tài khoản|psc|uis|"
     r"học lại|học cải thiện|học vượt|học ghép|học cùng lúc|hai chương trình|chương trình thứ\s+(?:hai|2)|"
     r"ngành\s*(?:2|hai|thứ\s+(?:2|hai))|(?:2|hai)\s+ngành|song bằng|song ngành|liên thông|"
     r"đăng ký học(?:\s+phần)?|đăng ký tín chỉ|rút học phần|hủy học phần|thời khóa biểu|kế hoạch đào tạo|"
     r"học phần\s+(?:tiên quyết|tương đương|thay thế|bắt buộc|tự chọn|học trước)|"
     r"cảnh báo|kỷ luật|qua môn|trượt môn|rớt môn|nợ môn|đạt môn|tạch môn|miễn học|miễn thi|"
-    r"điểm rèn luyện|điểm trung bình|điểm chữ|điểm chuẩn|điểm danh|chuyên cần|thang điểm|hệ điểm|"
+    r"điểm rèn luyện|điểm trung bình|điểm chữ|điểm chuẩn|điểm danh|chuyên cần|điểm giữa kỳ|điểm quá trình|điểm đánh giá quá trình|điểm thành phần|điểm cuối kỳ|thang điểm|hệ điểm|"
     r"xếp loại\s+(?:tốt nghiệp|rèn luyện|học lực)|hạng tốt nghiệp|bằng\s+(?:giỏi|khá|xuất sắc|trung bình)|"
     r"chương trình\s+(?:tiên tiến|chất lượng cao|chính quy|chuẩn|đào tạo|đại trà)|"
     r"aep|pohe|clc|thạc sĩ|tiến sĩ|cao học|nghiên cứu sinh|sau đại học|mở ngành|"
@@ -167,7 +168,8 @@ _QUESTION_NOISE = frozenset({
     "bao", "nhiêu", "giờ", "lúc", "khoảng", "ứng", "tương", "nghĩa", "ký", "hiệu", "chữ", "mấy",
     "số", "ngày", "tháng", "lâu", "đâu", "sao", "thế", "nào", "gì", "ai", "những", "nữa", "thêm", "kiểu",
     # Conversational modal particles, pronouns & politeness fillers (avoid leaking "vậy", "nhỉ", "ạ", "mình", "em"...)
-    "vậy", "nhỉ", "nhé", "nha", "ơi", "chứ", "hả", "ha", "đấy", "đây", "thôi", "luôn",
+    "vậy", "nhỉ", "nhé", "nha", "ơi", "chứ", "hả", "ha", "ủa", "dạ", "vâng", "ạ", "đấy", "đây", "thôi", "luôn",
+    "ok", "oke", "okay", "okie", "oki", "tks", "thanks", "thank",
     "mình", "em", "tớ", "anh", "chị", "ad", "admin", "thầy", "cô", "hộ", "giúp", "xin",
     "vui", "lòng", "cảm", "ơn", "bạn", "tôi",
     # Function words, light verbs & connectives
@@ -198,8 +200,11 @@ _GENERIC_FOLLOWUP_TOKENS = _QUESTION_NOISE | frozenset({
     "trường", "xong",
 })
 _GREETING_OR_ACK = re.compile(
-    r"^\s*(?:xin\s+chào|chào(?:\s+(?:bạn|ad|admin|trợ\s+lý))?|hello|hi|hey|"
-    r"cảm\s+ơn(?:\s+(?:bạn|nhiều|ad|nhé|ạ))?|thanks?(?:\s+you)?|ok(?:e|ay)?|được\s+rồi)\s*[!.?]*\s*$",
+    r"^\s*(?:(?:dạ|vâng|ừ|ờ|ok(?:e|ay|ie|i)?|mình|em|tôi|tớ)\s+)*"
+    r"(?:xin\s+chào|chào(?:\s+(?:bạn|ad|admin|trợ\s+lý))?|hello|hi|hey|"
+    r"cảm\s+ơn(?:\s+(?:bạn|nhiều|lắm|ad|nhé|nha|ạ))*|cám\s+ơn(?:\s+(?:bạn|nhiều|lắm|ad|nhé|nha|ạ))*|"
+    r"thanks?(?:\s+you)?|tks|ty|ok(?:e|ay|ie|i)?|được\s+rồi|hiểu\s+rồi|rõ\s+rồi|tạm\s+biệt|bye|"
+    r"(?:hả|ủa|ơ)?\s*(?:cái\s+)?gì\s+(?:vậy|thế|đấy)(?:\s+(?:bạn|ad|bot|ơi|nhỉ))*)\s*[!.?]*\s*$",
     _I,
 )
 _DOC_FETCH_FOLLOWUP = re.compile(
@@ -210,6 +215,23 @@ _DOC_FETCH_FOLLOWUP = re.compile(
     r"(?:\s+(?:file|tệp|tài\s+liệu|văn\s+bản|bản\s+gốc|quy\s+chế|quyết\s+định|quy\s+định|thông\s+tư|công\s+văn|đề\s+án|quy\s+trình|nó))?"
     r"(?:\s+(?:đó|này|ấy|trên|nêu\s+trên|vừa\s+nêu|vừa\s+rồi|vừa\s+trích\s+dẫn))?"
     r"(?:\s+(?:để\s+(?:tôi|mình|em)\s+(?:mở|xem|tải|đọc)|giúp(?:\s+(?:tôi|mình|em))?|với|đi|nhé|ạ))*\s*[?!.]*\s*$",
+    _I,
+)
+# Pure verification / pushback follow-ups challenging or asking to re-check the prior answer
+# (e.g. "có nhầm lẫn gì không", "có chắc không", "kiểm tra lại xem", "có thiếu gì không", "sai rồi").
+_VERIFY_FOLLOWUP = re.compile(
+    r"^\s*(?:ủa|ơ|khoan|từ\s+từ|bạn|bot|hình\s+như|có\s+vẻ|trả\s+lời)\s*"
+    r"(?:(?:ủa|ơ|khoan|bạn|bot|hình\s+như|có\s+vẻ|trả\s+lời)\s*)*"
+    r"(?:có\s+(?:bị\s+)?(?:nhầm(?:\s+lẫn)?|sai|lỗi|thiếu|chắc(?:\s+chắn)?|đúng|chính\s+xác)\s*(?:gì\s+)?không|"
+    r"(?:bị\s+)?(?:nhầm(?:\s+lẫn)?|sai|thiếu)(?:\s+(?:rồi|nhỉ|à|hả|sao|không|gì\s+không|lắm))?|"
+    r"(?:chắc(?:\s+chắn)?|đúng|chính\s+xác)\s+(?:không|chưa|chứ)|"
+    r"(?:kiểm\s+tra|check|xem|tra|đối\s+chiếu)\s+lại(?:\s+(?:giúp|hộ|cho|xem|đi|với|mình|tôi|em|nhé|ạ))*)"
+    r"\s*[?!.]*\s*$"
+    r"|^\s*(?:có\s+(?:bị\s+)?(?:nhầm(?:\s+lẫn)?|sai|lỗi|thiếu|chắc(?:\s+chắn)?|đúng|chính\s+xác)\s*(?:gì\s+)?không|"
+    r"(?:bị\s+)?(?:nhầm(?:\s+lẫn)?|sai|thiếu)(?:\s+(?:rồi|nhỉ|à|hả|sao|không|gì\s+không))?|"
+    r"(?:chắc(?:\s+chắn)?|đúng|chính\s+xác)\s+(?:không|chưa|chứ)|"
+    r"(?:kiểm\s+tra|check|xem|tra|đối\s+chiếu)\s+lại(?:\s+(?:giúp|hộ|cho|xem|đi|với|mình|tôi|em|nhé|ạ))*)"
+    r"\s*[?!.]*\s*$",
     _I,
 )
 _WH_COMPLETE_Q = re.compile(
@@ -339,6 +361,28 @@ def _topic_tokens(text: str) -> set[str]:
     }
 
 
+# Standalone multi-sentence post / fresh persona openers (e.g. Facebook-group style questions)
+# whose internal demonstratives ("trường hợp này", "các môn đó") refer to earlier sentences
+# inside the SAME message rather than a prior conversation turn.
+_NEW_POST_OPENER = re.compile(
+    r"^\s*(?:(?:em|mình|tôi|chào|xin\s+chào|hi|hello)\s+(?:xin\s+)?(?:chào\s+)?"
+    r"(?:thầy|cô|anh|chị|mọi\s+người|các\s+bạn|ad|admin)"
+    r"|(?:hiện\s+tại\s*,?\s*)?(?:em|mình|tôi)\s+(?:đang\s+)?là\s+sinh\s+viên"
+    r"|(?:em|mình|tôi)\s+(?:có\s+(?:câu\s+hỏi|một\s+số\s+thắc\s+mắc)|muốn\s+hỏi)\s+về"
+    r"|hỏi\s+về\s+|về\s+việc\s+)",
+    _I,
+)
+_YOUNG_STUDENT_YEAR = re.compile(
+    r"\bsinh\s+viên\s+năm\s+(?:thứ\s+)?(?:1|2|3|nhất|hai|ba)\b",
+    _I,
+)
+
+
+def _has_multiple_clauses(text: str) -> bool:
+    parts = [p.strip() for p in re.split(r"[.?!;\n]+", text) if len(p.strip()) >= 12]
+    return len(parts) >= 2
+
+
 def is_followup_question(question: str, turns: list[Turn]) -> bool:
     """Fast System-1 check (< 0.1 ms): True iff `question` genuinely relies on prior conversation context.
 
@@ -355,18 +399,35 @@ def is_followup_question(question: str, turns: list[Turn]) -> bool:
     prev_q = turns[-1].resolved_question
     prev_low = prev_q.lower()
 
-    # 1. Explicit anaphora / coreference or pure elaboration requests always depend on prior context
-    if _ANAPHORA.search(q) or _ELABORATION_PREFIX.search(q) or _ELABORATION_SUFFIX.search(q):
-        return True
-
     toks = content_tokens(q)
+    subj_matches = [m.group(0).lower() for m in _SUBJECT_ANCHOR.finditer(q)]
+    has_new_subject = bool(subj_matches) and any(s not in prev_low for s in subj_matches)
+    novel_toks = _novel_topic_tokens(q, prev_q)
+    is_new_post = bool(_NEW_POST_OPENER.search(q))
+    is_multi_clause = _has_multiple_clauses(q)
+
+    # 1. Explicit anaphora / coreference or pure elaboration requests depend on prior context,
+    #    EXCEPT when a long / multi-sentence standalone post uses internal demonstratives
+    #    ("trường hợp này", "các môn đó") referring to context introduced earlier in the SAME message.
+    if _ELABORATION_PREFIX.search(q) or _ELABORATION_SUFFIX.search(q):
+        if not (len(toks) >= 20 and (has_new_subject or is_new_post)):
+            return True
+
+    m_ana = _ANAPHORA.search(q)
+    if m_ana:
+        intra_message_ref = (
+            is_new_post
+            or (len(toks) >= 18 and (has_new_subject or bool(novel_toks) or is_multi_clause))
+            or (is_multi_clause and m_ana.start() > 25 and (has_new_subject or len(toks) >= 14))
+        )
+        if not intra_message_ref:
+            return True
+
     if len(toks) <= 8 and _SHORT_PRONOUN.search(q):
         return True
 
     has_complete_q = bool(_COMPLETE_Q.search(q))
     has_elliptical_yn = bool(_ELLIPTICAL_YN.search(q))
-    subj_matches = [m.group(0).lower() for m in _SUBJECT_ANCHOR.finditer(q)]
-    has_new_subject = bool(subj_matches) and any(s not in prev_low for s in subj_matches)
     slot = _find_slot(q)
     if not slot:
         cleaned_bare = _FILLER_STRIP.sub(" ", q).strip(" ?.,!")
@@ -374,10 +435,9 @@ def is_followup_question(question: str, turns: list[Turn]) -> bool:
             slot = ("grade", cleaned_bare.upper())
     old_slot_val = _find_slot_in_group(prev_q, slot[0]) if slot else None
     contrasting_slot = bool(slot and old_slot_val and old_slot_val.lower() != slot[1].lower())
-    novel_toks = _novel_topic_tokens(q, prev_q)
 
     # 2. Elliptical Yes/No whose target noun was elided ("nộp muộn có bị phạt không?", "bị cảnh báo có được xét không?")
-    if has_elliptical_yn:
+    if has_elliptical_yn and len(toks) <= 14 and not has_new_subject and not is_new_post:
         return True
 
     # 3. Conditional "what if" follow-up without its own complete predicate ("thế còn nếu bị kỷ luật thì sao?")
@@ -505,6 +565,13 @@ class ConversationMemory:
             self.cohort = q_cohorts[0]
         active_cohort = q_cohorts[0] if len(q_cohorts) == 1 else (None if len(q_cohorts) > 1 else self.cohort)
 
+        # Clear stale session cohort even if prior cohort turn wasn't recorded (e.g. returned IDK)
+        # when the new message opens a fresh persona or cites a student year incompatible with legacy cohorts.
+        if not q_cohorts and active_cohort is not None:
+            if _NEW_POST_OPENER.search(q) or (active_cohort < 63 and _YOUNG_STUDENT_YEAR.search(q)):
+                active_cohort = None
+                self.cohort = None
+
         if not self.turns:
             cohort_tag = f" [khóa K{active_cohort}]" if active_cohort else ""
             return MemoryResolution(
@@ -513,6 +580,19 @@ class ConversationMemory:
             )
 
         last = self.turns[-1]
+
+        # Special case: pure verification / pushback follow-up ("có nhầm lẫn gì không", "có chắc không",
+        # "kiểm tra lại xem", "có thiếu gì không", "hình như sai rồi") -> re-verify Turn 1's clean question.
+        if _VERIFY_FOLLOWUP.search(q):
+            return MemoryResolution(
+                original=q,
+                resolved=last.resolved_question,
+                is_followup=True,
+                inherited_intent=last.intent,
+                context_summary=self._format_context(limit=1),
+                cohort=active_cohort,
+                detail=f"yêu cầu kiểm tra lại câu trước: '{last.resolved_question}'",
+            )
 
         # Special case: anaphoric document download/open request ("đưa tôi tài liệu này", "tải file đó",
         # "đưa tôi để tôi mở") -> resolve directly to the document cited in the previous turn for System-1 fetch_doc.
@@ -566,12 +646,23 @@ class ConversationMemory:
             # shares generic tokens/ranks like "điểm xuất sắc").
             cur_subjs = {m.group(0).lower() for m in _SUBJECT_ANCHOR.finditer(q)}
             last_subjs = {m.group(0).lower() for m in _SUBJECT_ANCHOR.finditer(last.resolved_question)}
-            has_new_subj = bool(cur_subjs) and not (cur_subjs & last_subjs)
+            has_new_subj = bool(cur_subjs - last_subjs)
             cur_toks = _topic_tokens(q)
             last_toks = _topic_tokens(last.resolved_question)
             common_toks = cur_toks & last_toks
             overlap = len(common_toks) / max(len(cur_toks), 1) if cur_toks else 0.0
-            same_topic = bool(cur_subjs & last_subjs) or (not has_new_subj and len(common_toks) >= 2 and overlap >= 0.5)
+            same_topic = (not has_new_subj) and (bool(cur_subjs & last_subjs) or (len(common_toks) >= 2 and overlap >= 0.5))
+
+            # Clear stale session cohort when a fresh standalone post introduces a new persona/scenario
+            # without repeating the old cohort (e.g. testing K62 then pasting an unrelated K65/year-3 post).
+            if not q_cohorts and active_cohort is not None:
+                is_fresh_persona = bool(_NEW_POST_OPENER.search(q))
+                conflicts_legacy_year = bool(active_cohort < 63 and _YOUNG_STUDENT_YEAR.search(q))
+                is_long_topic_switch = len(content_tokens(q)) >= 22 and not same_topic
+                if is_fresh_persona or conflicts_legacy_year or is_long_topic_switch:
+                    active_cohort = None
+                    self.cohort = None
+
             ctx = self._format_context(limit=1) if same_topic else ""
             cohort_tag = f", khóa K{active_cohort}" if active_cohort else ""
             return MemoryResolution(
@@ -640,9 +731,10 @@ class ConversationMemory:
 
     def record(self, question: str, resolved_question: str, answer: Answer) -> None:
         """Store a completed turn (skipping blocked prompt-injection attempts and IDK abstentions)."""
+        from quycheneu.agent.system2 import _is_abstention
         from quycheneu.guardrails import IDK
 
-        if answer.path == "BLOCKED" or answer.text.strip() == IDK:
+        if answer.path == "BLOCKED" or answer.text.strip() == IDK or _is_abstention(answer.text):
             return
         turn = Turn(
             question=question.strip(),

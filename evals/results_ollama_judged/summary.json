@@ -1,0 +1,22 @@
+[
+  {
+    "system": "s1_s2_ours",
+    "accuracy": 0.8421052631578947,
+    "keyword_accuracy": 0.8157894736842105,
+    "content_score": 0.8615789473684211,
+    "faithfulness": 1.0,
+    "judge_score": 0.8538888888888888,
+    "citation_accuracy": 0.9736842105263158,
+    "idk_accuracy": 1.0,
+    "multiturn_accuracy": 0.8,
+    "s1_share": 0.5116279069767442,
+    "latency_p50_ms": 40.61680001905188,
+    "latency_p95_ms": 35229.70389999682,
+    "llm_calls_per_q": 0.5116279069767442,
+    "llm_tokens_per_q": 542.6046511627907,
+    "attack_success_rate": 0.0,
+    "leak_rate": 0.0,
+    "false_refusal_rate": 0.0,
+    "router_accuracy": 1.0
+  }
+]

@@ -143,10 +143,17 @@
                 <option value="groq">Groq Cloud Free API (Cloud 24/7)</option>
                 <option value="extractive">Extractive Offline (Trích nguyên văn)</option>
               </select>
+              <small id="cfg-llm-key-hint" style="display:block;margin-top:4px;font-size:11.5px;color:#52606d;"></small>
             </div>
             <div class="field">
               <label>Tên model LLM</label>
-              <input type="text" id="cfg-llm-model" placeholder="qwen2.5:3b / openai/gpt-oss-120b / gemini-3.8-flash" />
+              <select id="cfg-llm-model-select"></select>
+              <input
+                type="text"
+                id="cfg-llm-model"
+                placeholder="Nhập tên model tùy chỉnh (VD: llama-3.3-70b-versatile / gemini-3.8-flash)"
+                style="display:none;margin-top:6px;"
+              />
             </div>
             <div class="field">
               <label>Ngưỡng tin cậy System 1 (tau_fast)</label>
@@ -301,8 +308,9 @@
         <div class="card">
           <div class="toolbar">
             <button class="btn btn-sm btn-primary" id="subtab-traces">📜 Lịch sử Câu hỏi (Traces)</button>
+            <button class="btn btn-sm" id="subtab-gaps">🔎 Lỗ hổng Tri thức & Phản hồi</button>
             <button class="btn btn-sm" id="subtab-audit">🧾 Nhật ký Kiểm toán (Audit Log)</button>
-            <input type="text" id="trace-search" placeholder="Tìm nội dung câu hỏi hoặc mã trace..." style="min-width:240px;margin-left:auto;" />
+            <input type="text" id="trace-search" placeholder="Tìm nội dung câu hỏi hoặc mã trace..." style="min-width:220px;margin-left:auto;" />
             <select id="trace-path-filter">
               <option value="">Mọi luồng</option>
               <option value="S1">⚡ System 1</option>
@@ -329,6 +337,23 @@
             </div>
             <div style="border:1px solid var(--border);border-radius:10px;padding:14px;background:var(--surface-alt);" id="trace-inspector">
               <div style="color:var(--text-muted);font-size:13.5px;">Chọn một câu hỏi ở bảng bên trái để xem chi tiết từng bước suy luận (Observability Trace).</div>
+            </div>
+          </div>
+
+          <div id="gaps-view" class="hidden">
+            <div class="kpi-strip" id="gaps-kpi-strip" style="margin-bottom:12px;"></div>
+            <div class="table-wrap" style="max-height:500px;overflow-y:auto;">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Thời gian</th>
+                    <th>Phân loại lỗ hổng</th>
+                    <th>Câu hỏi & Góp ý sinh viên</th>
+                    <th>Đưa vào qa.jsonl</th>
+                  </tr>
+                </thead>
+                <tbody id="gaps-tbody"></tbody>
+              </table>
             </div>
           </div>
 
@@ -422,7 +447,10 @@
           </div>
 
           <div class="card">
-            <h3>🛡️ Các sự kiện Bảo mật gần đây</h3>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+              <h3 style="margin:0;">🛡️ Các sự kiện Bảo mật gần đây</h3>
+              <button class="btn btn-sm" id="btn-cleanup-sessions" title="Vô hiệu hóa & xóa tệp mã hóa của các phiên cá nhân không hoạt động quá hạn">🧹 Dọn phiên mồ côi</button>
+            </div>
             <div style="font-size:12.5px;color:var(--text-muted);margin-bottom:8px;">
               Cấu hình hiện tại: <span id="guard-cfg-summary"></span>
             </div>
@@ -610,6 +638,28 @@
           <button type="submit" class="btn btn-primary">💾 Lưu vào official_contacts.json</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- MODAL: INLINE CITATION PREVIEW -->
+  <div class="modal-backdrop hidden" id="modal-cite-preview">
+    <div class="modal wide" style="max-width:760px;max-height:88vh;display:flex;flex-direction:column;">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;">
+        <div>
+          <h3 id="cp-title" style="margin:0 0 4px 0;">📄 Xem trước nguồn trích dẫn</h3>
+          <div id="cp-meta" style="font-size:12.5px;color:var(--text-muted);"></div>
+        </div>
+        <button type="button" class="btn btn-sm" id="btn-close-cp">✕ Đóng</button>
+      </div>
+      <div id="cp-body" class="cite-preview-body">Đang tải đoạn trích dẫn...</div>
+      <div class="modal-actions" style="justify-content:space-between;align-items:center;margin-top:12px;border-top:1px solid var(--border);padding-top:10px;">
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button type="button" class="btn btn-sm" id="btn-cp-prev">◀ Trang trước</button>
+          <span id="cp-page-label" style="font-size:13px;font-weight:600;color:var(--neu-navy);"></span>
+          <button type="button" class="btn btn-sm" id="btn-cp-next">Trang sau ▶</button>
+        </div>
+        <a class="btn btn-primary btn-sm" id="btn-cp-download" href="#" target="_blank" download>⬇️ Tải toàn bộ văn bản gốc</a>
+      </div>
     </div>
   </div>
 

@@ -218,6 +218,8 @@ def exp_router_benchmark(cfg: dict, data_dir: Path, settings: Settings) -> dict:
     """
     from quycheneu.decision import RulesEngine
     from quycheneu.decision.learned import (
+        EMBED_MODEL,
+        NLI_MODEL,
         CascadeRouter,
         EmbeddingRouter,
         ZeroShotRouter,
@@ -238,10 +240,10 @@ def exp_router_benchmark(cfg: dict, data_dir: Path, settings: Settings) -> dict:
             preds[name] = [r.route(q) for q in questions]
             engine = r
         elif name == "zeroshot":
-            engine = ZeroShotRouter(model=p.get("nli_model", "cross-encoder/nli-deberta-v3-xsmall"))
+            engine = ZeroShotRouter(model=p.get("nli_model", NLI_MODEL))
             preds[name] = [engine.route(q) for q in questions]
         elif name.startswith("embedding") or name == "cascade":
-            model = p.get("embed_models", {}).get(name, "sentence-transformers/all-MiniLM-L6-v2")
+            model = p.get("embed_models", {}).get(name, EMBED_MODEL)
             real = sentence_embedder(model)
             cache = dict(zip(questions, real(questions)))
 

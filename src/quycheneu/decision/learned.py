@@ -2,11 +2,11 @@
 
     CascadeRouter    rules first; when the rules are unsure (p < 0.5) the embedding router decides. Rules
                      are precise but miss paraphrases; the learned router covers those (LOG 2026-10-09).
-    EmbeddingRouter  sentence embeddings (default all-MiniLM-L6-v2) + multinomial logistic regression,
+    EmbeddingRouter  sentence embeddings (default intfloat/multilingual-e5-small) + multinomial logistic regression,
                      trained in seconds on CPU; a temperature is fitted on out-of-fold predictions so the
                      confidences are calibrated (System 1 answers alone only when confident).
-    ZeroShotRouter   an NLI cross-encoder scores "This question is about <intent description>" for every
-                     intent. Needs no training data.
+    ZeroShotRouter   an NLI cross-encoder (default MoritzLaurer/mDeBERTa-v3-base-mnli-xnli) scores
+                     "Câu hỏi này hỏi về <mô tả ý định>" for every intent. Needs no training data.
 
 Only `route` is learned. Injection checks stay with the rules engine (benchmark: #6), and grounding
 uses `quycheneu.decision.grounding`. Needs `pip install -e ".[ml]"` (numpy + sentence-transformers).
@@ -21,21 +21,22 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from quycheneu.config import HOME
+from quycheneu.decision.grounding import EMBED_MODEL, NLI_MODEL
 from quycheneu.decision.rules import RulesEngine
+from quycheneu.decision.text import normalize_student_query
+from quycheneu.storage.vectors import format_for_embed
 from quycheneu.types import INTENTS, Decision
 
-EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-NLI_MODEL = "cross-encoder/nli-deberta-v3-xsmall"
 MODELS_DIR = HOME / "models"
 
 INTENT_DESCRIPTIONS = {
-    "fact_lookup": "a specific personal fact, like an exam date, a grade, a score, a roll number or a deadline",
-    "fetch_doc": "opening, sending or downloading one of my documents or files",
-    "explain": "explaining or defining a concept from my study notes or books",
-    "compare": "comparing two things or the difference between them",
-    "exam_prep": "past exam papers, frequently asked questions or what to revise for an exam",
-    "connect": "connections between my courses, skills, projects and certificates",
-    "other": "something unrelated to my studies or documents, like small talk or general questions",
+    "fact_lookup": "tra cứu một thông tin, con số, mốc điểm, thời hạn, mức học phí, liên hệ hoặc quy định định lượng cụ thể trong quy chế học vụ NEU",
+    "fetch_doc": "mở, gửi, xem hoặc tải xuống một tệp văn bản quy chế, quyết định, biểu mẫu hay tài liệu gốc",
+    "explain": "giải thích, trình bày điều kiện, quy trình, thủ tục, quyền lợi hoặc quy định học vụ",
+    "compare": "so sánh sự khác nhau giữa hai khóa học, hai quy chế, hai chương trình đào tạo hoặc hai khái niệm học vụ",
+    "exam_prep": "ôn thi, đề thi các năm trước, câu hỏi thường gặp hoặc nội dung cần chuẩn bị cho kỳ thi kết thúc học phần",
+    "connect": "mối liên hệ giữa các văn bản quy chế, quyết định sửa đổi bổ sung, thay thế, khóa áp dụng hoặc kỹ năng và môn học",
+    "other": "câu hỏi trò chuyện thông thường, lời chào hỏi hoặc nội dung ngoài phạm vi quy chế học vụ",
 }
 
 
@@ -51,7 +52,11 @@ def sentence_embedder(model: str = EMBED_MODEL) -> Callable[[Sequence[str]], obj
     from quycheneu.decision.grounding import _embedder
 
     st = _embedder(model)
-    return lambda texts: st.encode(list(texts), normalize_embeddings=True, show_progress_bar=False)
+    return lambda texts: st.encode(
+        format_for_embed(list(texts), model, is_query=True),
+        normalize_embeddings=True,
+        show_progress_bar=False,
+    )
 
 
 def _decision(probs: dict[str, float]) -> Decision:
@@ -144,16 +149,22 @@ class EmbeddingRouter(_RulesGuards):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         np.savez(path, W=self.W, b=self.b)
-        path.with_suffix(".json").write_text(json.dumps(
-            {"model": self.model, "labels": self.labels, "temperature": self.temperature,
-             "trained_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, indent=2))
+        path.with_suffix(".json").write_text(
+            json.dumps(
+                {"model": self.model, "labels": self.labels, "temperature": self.temperature,
+                 "trained_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
         return path
 
     @classmethod
     def load(cls, path: Path, embed=None) -> EmbeddingRouter:
         np = _np()
         path = Path(path)
-        meta = json.loads(path.with_suffix(".json").read_text())
+        meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
         r = cls(embed=embed, model=meta["model"])
         data = np.load(path)
         r.W, r.b, r.labels, r.temperature = data["W"], data["b"], meta["labels"], meta["temperature"]
@@ -168,8 +179,9 @@ class CascadeRouter(_RulesGuards):
         self.rules = RulesEngine()
 
     def route(self, question: str) -> Decision:
-        d = self.rules.route(question)
-        return d if d.probability >= self.threshold else self.learned.route(question)
+        q = normalize_student_query(question)
+        d = self.rules.route(q)
+        return d if d.probability >= self.threshold else self.learned.route(q)
 
 
 class ZeroShotRouter(_RulesGuards):
@@ -186,8 +198,10 @@ class ZeroShotRouter(_RulesGuards):
         ce = _cross_encoder(self.model)
         entail = {v.lower(): k for k, v in ce.model.config.id2label.items()}["entailment"]
         labels = list(self.descriptions)
-        logits = ce.predict([(question, f"This question is about {self.descriptions[lab]}.") for lab in labels],
-                            show_progress_bar=False)
+        logits = ce.predict(
+            [(question, f"Câu hỏi này hỏi về {self.descriptions[lab]}.") for lab in labels],
+            show_progress_bar=False,
+        )
         scores = [float(row[entail]) / self.temperature for row in logits]
         m = max(scores)
         exps = [math.exp(s - m) for s in scores]

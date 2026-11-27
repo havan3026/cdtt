@@ -227,8 +227,8 @@ def test_casual_prefix_topic_shift_not_polluted():
     assert "học phí" in r_how_pay.resolved.lower()
     assert "vậy" not in r_how_pay.resolved.lower()
 
-    # Greetings / acknowledgments MUST NOT get prior topic glued onto them
-    for ack in ("Cảm ơn bạn", "Xin chào", "ok"):
+    # Greetings / acknowledgments / bare confusion reactions MUST NOT get prior topic glued onto them
+    for ack in ("Cảm ơn bạn", "mình cảm ơn", "em cảm ơn nhiều ạ", "oke cảm ơn", "ok cảm ơn bạn nhiều", "Xin chào", "ok", "hả gì vậy bạn"):
         r_ack = mem.resolve(ack)
         assert not r_ack.is_followup, f"Greeting/ack {ack!r} must not trigger follow-up: {r_ack.resolved!r}"
 
@@ -336,6 +336,68 @@ def test_contextual_followups_and_slot_paradigms():
         rf = mem7.resolve(fq)
         assert rf.is_followup, f"Expected grade follow-up for {fq!r}, got {rf}"
         assert expected_sub in rf.resolved.lower(), f"Expected {expected_sub!r} in {rf.resolved!r}"
+
+    # 6. Verification / pushback follow-ups ("có nhầm lẫn gì không", "có chắc không", "kiểm tra lại xem")
+    mem8 = ConversationMemory(max_turns=5)
+    q_ielts = "Chương trình chính quy học bằng tiếng Việt cần chuẩn đầu ra ngoại ngữ bậc nào, tương đương IELTS bao nhiêu?"
+    mem8.record(q_ielts, q_ielts, Answer(text="Bậc 4, IELTS 5.5 [1].", intent="fact_lookup", path="S1"))
+    for vq in ("có nhầm lẫn gì không", "có chắc không?", "kiểm tra lại giúp mình", "hình như sai rồi", "có thiếu gì không"):
+        rv = mem8.resolve(vq)
+        assert rv.is_followup, f"Expected verification follow-up for {vq!r}, got {rv}"
+        assert rv.resolved == q_ielts, f"Expected clean re-check of Turn 1, got {rv.resolved!r}"
+    # Standalone question containing "có đúng không" MUST NOT be hijacked as verification follow-up
+    r_not_ver = mem8.resolve("email qldt@neu.edu.vn có đúng không?")
+    assert not r_not_ver.is_followup, f"False positive verify follow-up: {r_not_ver.resolved!r}"
+
+    # 7. Long multi-sentence standalone posts with internal demonstratives ("trường hợp này", "các môn này", "các môn đó")
+    #    and fresh personas MUST NOT inherit prior topics or stale session cohorts (K62/K68).
+    mem9 = ConversationMemory(max_turns=5)
+    mem9.record(
+        "em muốn lấy lại tiền bảo hiểm nộp lúc đầu năm thì làm thế nào",
+        "em muốn lấy lại tiền bảo hiểm nộp lúc đầu năm thì làm thế nào",
+        Answer(text="Liên hệ đơn vị phụ trách bảo hiểm [1].", intent="other", path="S2"),
+    )
+    mem9.cohort = 62
+    q_long_fee = (
+        "Em là sinh viên đăng ký học song ngành Thương mại điện tử. Hiện tại, em đã hoàn thành việc đóng học phí "
+        "của cả ngành học thứ nhất và ngành học thứ hai. Tuy nhiên trên website vẫn báo em còn nợ học phí. "
+        "Và trường hợp này em cần liên hệ bộ phận nào để được kiểm tra ạ?"
+    )
+    r_fee = mem9.resolve(q_long_fee)
+    assert not r_fee.is_followup, f"Long standalone post wrongly glued: {r_fee.resolved!r}"
+    assert "bảo hiểm" not in r_fee.resolved.lower()
+    assert r_fee.cohort is None
+
+    # Stale K62 must NOT stick to an unrelated year-3 student post or fresh procedure question
+    mem9.cohort = 62
+    q_y3 = (
+        "Hiện tại em đang là sinh viên năm 3 và chuẩn bị đăng ký tín chỉ cho học kỳ Xuân sắp tới. "
+        "Em dự định chỉ đăng ký 9 tín chỉ trong học kỳ Thu năm 4 thì có vi phạm số tín chỉ tối thiểu không?"
+    )
+    r_y3 = mem9.resolve(q_y3)
+    assert not r_y3.is_followup and r_y3.cohort is None
+
+    # Intra-sentence "các môn này" / "các môn đó" must NOT glue prior turn topics
+    mem9.record(
+        "chứng chỉ tin học tốt nghiệp",
+        "chứng chỉ tin học tốt nghiệp",
+        Answer(text="MOS hoặc IC3 [1].", intent="fact_lookup", path="S2"),
+    )
+    q_long_ta = (
+        "Hi mọi người, mình có đăng ký xét chuẩn đầu ra tiếng anh và chuyển điểm tiếng anh 123, "
+        "mình muốn hỏi cần nộp lệ phí bao nhiêu và có cần nộp phí tín chỉ cho các môn này không ạ?"
+    )
+    r_ta = mem9.resolve(q_long_ta)
+    assert not r_ta.is_followup and "tin học" not in r_ta.resolved.lower()
+
+    # Vietnamese abstention answers MUST NOT be recorded into memory
+    before_len = len(mem9.turns)
+    mem9.record(
+        q_long_ta,
+        q_long_ta,
+        Answer(text="Tôi không tìm thấy thông tin cụ thể trong văn bản [1] hoặc [2].", intent="other", path="S2"),
+    )
+    assert len(mem9.turns) == before_len
 
 
 if __name__ == "__main__":
