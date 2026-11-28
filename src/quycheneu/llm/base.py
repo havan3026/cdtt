@@ -167,12 +167,21 @@ def build_answer_user_prompt(question: str, chunks: list[Chunk], *, history: str
             "chưa tích lũy còn lại nhỏ hơn mức tối thiểu đó (không kết luận vội nếu tổng còn lại vẫn lớn hơn mức tối thiểu) [1], [2]."
         )
     elif (
-        "chuyen diem" in q_asc
+        any(k in q_asc for k in ("xep loai tot nghiep", "hang tot nghiep"))
+        and any(k in src_asc for k in ("3,60", "3.60"))
+        and any(k in src_asc for k in ("2,00", "2.00"))
+    ):
+        term_note = (
+            "\nLưu ý: Liệt kê đầy đủ tất cả các hạng/mức xếp loại tốt nghiệp và khoảng điểm thang 4 có trong nguồn [1], [2]."
+        )
+    elif (
+        any(k in q_asc for k in ("chuyen diem", "chuyen doi tuong duong", "tuong duong hoc phan"))
         and any(k in src_asc for k in ("tuong duong it nhat 75%", "con hieu luc"))
     ):
         term_note = (
             "\nLưu ý: 'chuyển điểm' ứng với 'công nhận kết quả học tập và chuyển đổi tín chỉ' — "
-            "nêu rõ điều kiện trong nguồn (như tương đương ít nhất 75% hoặc chứng chỉ còn hiệu lực) và đầu mối liên hệ [1], [2]."
+            "nêu ĐỦ cả điều kiện nội dung tương đương (ít nhất 75%) và điều kiện điểm (từ điểm D / 4,5 thang 10 trở lên) "
+            "hoặc hiệu lực chứng chỉ theo nguồn [1], [2]."
         )
     elif (
         any(k in q_asc for k in ("can lam gi", "phai lam gi", "nen lam gi", "khac phuc"))

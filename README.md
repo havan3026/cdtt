@@ -32,7 +32,7 @@
 |---|---|---|
 | **Model** | Hỗ trợ linh hoạt **Ollama local** (mặc định `qwen2.5:3b`), **Cloud API miễn phí** không cần thư viện ngoài (**Google Gemini** `gemini-3.8-flash` / **Groq** `openai/gpt-oss-120b`), và **chế độ offline dự phòng (`extractive`)** | `src/quycheneu/llm/` |
 | **Workflow Agent (System 1 + System 2)** | Luồng 2 tầng: Chốt chặn đầu vào (G1) → Bộ nhớ ngắn hạn (`s1.memory`) → Router (`s1.router`) → Nhánh nhanh S1 (`facts_lookup` / `fetch_doc`, 0 LLM call) hoặc LangGraph Agent S2 (lập kế hoạch → tìm kiếm đa khóa + Knowledge Graph → tổng hợp) | `src/quycheneu/orchestrator.py`, `src/quycheneu/agent/`, `src/quycheneu/decision/`, `src/quycheneu/memory.py` |
-| **RAG & Quản lý phiên bản văn bản** | Bộ đọc cấu trúc thuần Python cho **`.docx`, `.doc`, `.pdf`, `.md`, `.txt`** (giữ Heading, bảng biểu có nhãn cột & tự động phân trang `p.X`), chỉ mục SQLite FTS5 bigram tiếng Việt, nạp đồng thời **76 văn bản** (40 `.docx` + 36 `.doc`, ~2.052 chunks) kèm đủ **7 siêu dữ liệu phiên bản** (`K54–K67+`, hiệu lực, quan hệ sửa đổi/thay thế) & Đồ thị tri thức | `src/quycheneu/ingest/`, `src/quycheneu/storage/`, `src/quycheneu/versioning.py`, `src/quycheneu/graph.py` |
+| **RAG & Quản lý phiên bản văn bản** | Bộ đọc cấu trúc thuần Python cho **`.docx`, `.doc`, `.pdf`, `.md`, `.txt`** (giữ Heading, bảng biểu có nhãn cột & tự động phân trang `p.X`), Legal-aware Chunking, tìm kiếm **Dual-FTS5 tiếng Việt có dấu/không dấu** (+ Hybrid Dense Vector/RRF tùy chọn), nạp đồng thời **76 văn bản** (40 `.docx` + 36 `.doc`, **2.219 chunks**) kèm đủ **7 siêu dữ liệu phiên bản** (`K54–K67+`, hiệu lực, quan hệ sửa đổi/thay thế) & Đồ thị tri thức | `src/quycheneu/ingest/`, `src/quycheneu/storage/`, `src/quycheneu/versioning.py`, `src/quycheneu/graph.py` |
 | **Guardrails & Bảo vệ dữ liệu** | Chặn Prompt Injection (G1), kiểm tra căn cứ trích dẫn + retry (G2), phân biệt **Danh mục liên hệ công vụ chính thức** (`official_contacts.json`, 9 đơn vị NEU & Bộ GD&ĐT) + email công việc với **PII cá nhân** (G3), mã hóa **AES-GCM Vault** & cô lập tài liệu cá nhân theo `session_id` (tự vô hiệu hóa khi kết thúc phiên) | `src/quycheneu/guardrails/`, `src/quycheneu/vault/`, `evals/data/official_contacts.json` |
 | **Observability** | Truy vết từng bước (`s1.guard`, `s1.memory`, `s1.router`, `s2.*`) kèm thời gian (`ms`) & mã trace, nhật ký kiểm toán (`audit`), **Trang Quản trị viên** xem lịch sử/Traces/Audit & xuất CSV, hỗ trợ xuất **OpenTelemetry** sang **Arize Phoenix** | `src/quycheneu/observability.py`, `src/quycheneu/web/server.py`, lệnh `quycheneu traces`, `quycheneu trace`, `quycheneu audit` |
 | **Evals** | Bộ dữ liệu đánh giá học vụ NEU (`qa.jsonl` 43 câu có `reference_answer`, `multiturn.jsonl` 10 lượt hội thoại / 4 phiên, `redteam.jsonl` 20 ca tấn công/rò rỉ); so sánh 4 cấu hình (ablation study), chấm nội dung + độ trung thực G2 + tùy chọn **LLM-as-a-Judge (`--judge`)**, chạy được cả qua CLI và Admin Dashboard | `evals/data/`, `evals/results/`, `src/quycheneu/evaluation.py`, `src/quycheneu/research/metrics.py`, `tests/` |
@@ -193,56 +193,75 @@ flowchart TD
 
 ## 🔧 Phần nhóm đã thực hiện (So với nền tảng Smriti gốc)
 
-| Hạng mục cải tiến | File chính | Đóng góp của nhóm |
-|---|---|---|
-| **Xử lý tiếng Việt & Parser `.docx`/`.doc` thuần Python** | `storage/db.py`, `ingest/parsers.py`, `llm/base.py` | Tách từ Unicode + bigram tiếng Việt cho FTS5, giữ điểm chữ (`A+`–`F`), đọc cấu trúc Heading & bảng biểu có nhãn cột, hỗ trợ trực tiếp cả `.doc` (Word 97–2003 OLE2/CFBF) và tự động phân trang `p.X` không cần thư viện/binary ngoài |
-| **System 1 Fast Path cho Quy chế NEU** | `ingest/facts.py`, `decision/facts_match.py`, `decision/rules.py`, `orchestrator.py` | Xây dựng 37 luật trích xuất **43 sự kiện định lượng** từ quy chế hiện hành (tín chỉ, thang điểm, tốt nghiệp, ĐRL, học bổng, học phí, CĐR ngoại ngữ, cải thiện điểm...), nhận diện tiếng Việt cho `fact_lookup` & `fetch_doc`, nâng `S1 share` từ `0%` → **`62%`** và `Router acc.` → **`100%`** |
-| **Short-term Memory (Bộ nhớ ngắn hạn)** | `memory.py`, `storage/db.py`, `web/server.py`, `ui/chainlit_app.py` | Bộ nhớ cửa sổ trượt 5 lượt theo phiên (không lưu hồ sơ cá nhân lâu dài), xử lý câu hỏi nối tiếp ở System 1 (`< 2 ms`, 0 LLM call): đổi đối tượng cùng khung (*Xuất sắc → Giỏi → Khá*), tham chiếu đại từ, nhớ khóa (`K60`/`K66`) và tự ngắt mạch khi đổi chủ đề |
-| **Quản lý phiên bản cho 76 văn bản quy chế** | `versioning.py`, `storage/db.py`, `agent/system2.py` | Lưu đồng thời toàn bộ **76 văn bản** (40 `.docx` quy chế/quyết định + 36 `.doc` quy trình học vụ Phòng QLĐT) với 7 siêu dữ liệu phiên bản (`K54–K67+`, hiệu lực, quan hệ sửa đổi/thay thế), hỗ trợ ghi đè metadata qua Admin UI (`version_overrides.json`), lọc/so sánh đúng theo khóa và tự kéo văn bản sửa đổi (`QĐ 554` → `QĐ 2081`, `QĐ 1326` → `QĐ 830`) |
-| **Guardrails G3 & Cô lập tài liệu cá nhân theo phiên** | `guardrails/pii.py`, `guardrails/checks.py`, `ingest/pipeline.py`, `evals/data/official_contacts.json` | Xây dựng **Danh mục liên hệ công vụ chính thức** (`9 đơn vị NEU & Bộ GD&ĐT`), phân tách email công việc `@neu.edu.vn`/`@moet.gov.vn` với PII cá nhân & `@st.neu.edu.vn`, cô lập tài liệu cá nhân mã hóa AES-GCM theo `session_id` và tự vô hiệu hóa khi kết thúc phiên |
-| **Cổng Web Học vụ NEU, Cloud LLM & Đóng gói triển khai** | `web/server.py`, `web/asgi.py`, `llm/cloud.py`, `Dockerfile`, `docker-compose.yml`, `render.yaml` | Xây dựng hoàn chỉnh Cổng Web FastAPI tách biệt Sinh viên & Quản trị viên (đồng bộ trực tiếp tài liệu, traces, evals, guardrails), bổ sung Cloud LLM miễn phí (Gemini/Groq), hỗ trợ `--share` HTTPS tunnel và đóng gói Docker/Render |
-| **Bộ dữ liệu & Chấm điểm thực tế (Evals)** | `evals/data/`, `research/metrics.py`, `evaluation.py`, `tests/` | Xây dựng bộ đánh giá NEU (`qa.jsonl` 43 câu, `multiturn.jsonl` 10 lượt / 4 phiên, `redteam.jsonl` 20 ca), chấm theo nội dung thực tế + bigram F1 + độ trung thực G2 (`Faithfulness`) + tùy chọn **LLM-as-a-Judge (`--judge`)**, phân tích lỗi tự động và **8 bộ kiểm thử tự động** |
+Đối chiếu trực tiếp với commit nền tảng Smriti gốc (`5db34f66`, giấy phép Apache-2.0 — **43 file Python / 3.809 dòng code**, demo tiếng Anh 10 file `.md` giả tưởng), dự án **AskNEU (`quycheneu`)** đã được mở rộng lên **50 file Python (`14.068` dòng, +10.259 LOC)** cùng **`3.462` dòng Web Frontend**, cấu hình triển khai Docker/Render và **76 văn bản quy chế thật của NEU**.
+
+- **Kế thừa từ Smriti gốc:** ý tưởng kiến trúc 2 tầng System 1 / System 2, khung điều phối LangGraph Agent, khung SQLite FTS5, AES-GCM Vault và bản mẫu Chainlit ban đầu.
+- **10 hạng mục nhóm thiết kế và phát triển mới / viết lại sâu:**
+
+| STT | Hạng mục đóng góp | File chính (quy mô thực tế) | Nội dung cải tiến so với Smriti gốc |
+|---:|---|---|---|
+| **1** | **Bộ đọc & phân trang tài liệu pháp quy thuần Python (`.docx`, `.doc`, `.pdf`)** | `ingest/parsers.py` *(87 → 623 LOC)*, `ingest/chunker.py` *(58 → 207 LOC)* | Xây mới parser thuần Python cho `.docx` (OpenXML) và `.doc` (Word 97–2003 OLE2/CFBF, không cần LibreOffice); giữ nguyên Heading `Chương/Điều/Khoản`, đọc **bảng biểu có nhãn cột**, bảo toàn **số trang `p.X`**, và **Legal-aware Chunking** không cắt gộp 2 điều luật khác nhau. |
+| **2** | **Tìm kiếm lai tiếng Việt (Dual-FTS5 có dấu/không dấu + Hybrid Vector/RRF + WAL)** | `storage/db.py` *(245 → 1.598 LOC)*, `storage/vectors.py` *(**mới 238 LOC**)*, `decision/text.py` *(34 → 131 LOC)* | Nâng cấp từ FTS5 tiếng Anh thành **Dual-FTS5** (`chunks_fts` + `chunks_fts_ascii` tự migration), bigram tiếng Việt, từ điển đồng nghĩa & chuẩn hóa viết tắt sinh viên NEU (`ccta`, `đki`, `xét tn`, `học ghép`...), rút gọn truy vấn cho bài đăng dài, gộp chunk liên tiếp giữ danh sách & điều khoản hiệu lực, lọc đối tượng (`_audience_penalty`), **SQLite WAL** chịu tải đồng thời và sẵn sàng **Hybrid Dense Vector + RRF** (`multilingual-e5-small`). |
+| **3** | **Quản lý phiên bản cho 76 văn bản quy chế & Đồ thị tri thức NEU** | `versioning.py` *(**mới 666 LOC**)*, `graph.py` *(235 → 366 LOC)* | **Hoàn toàn mới.** Lưu đồng thời 76 văn bản cũ & mới với đủ **7 siêu dữ liệu phiên bản** (`K54–K60`, `K61–K62`, `K63+`, trạng thái hiệu lực, quan hệ sửa đổi/thay thế), tự đồng truy xuất văn bản sửa đổi (`QĐ 554` ↔ `QĐ 2081`, `QĐ 1326` ↔ `QĐ 830`), ghi đè siêu dữ liệu từ Admin (`version_overrides.json`), chủ động hiển thị ghi chú làm rõ khóa (`version_note`), và xây dựng lại Đồ thị tri thức cho quy chế NEU. |
+| **4** | **Nhánh nhanh System 1 chuyên biệt Học vụ NEU (43 facts + Bộ tính đa điều kiện)** | `orchestrator.py` *(198 → 1.352 LOC)*, `ingest/facts.py` *(26 → 368 LOC)*, `decision/rules.py` *(90 → 186 LOC)* | Xây **37 luật trích xuất 43 sự kiện định lượng NEU**, **Bộ tính học vụ đa điều kiện tại S1** (kiểm tra hạ bậc tốt nghiệp >5% học lại/kỷ luật, xét 4 điều kiện học bổng KKHT QĐ 110, phân loại ĐRL & điểm thang 4/10, bảng quy đổi điểm chữ `A+`–`F` theo khóa), xử lý chào hỏi/chitchat, phân luồng ý định tiếng Việt (`router.jsonl` 84 câu) và điều phối câu hỏi 2 ý (*tình huống + liên hệ ai*). |
+| **5** | **Short-term Memory (Bộ nhớ hội thoại ngắn hạn theo phiên)** | `memory.py` *(**mới 762 LOC**)*, bảng `memory_turns` | **Hoàn toàn mới** (Smriti chỉ hỏi-đáp đơn lượt). Bộ nhớ cửa sổ trượt **5 lượt theo `session_id`** (không lưu hồ sơ cá nhân dài hạn): giữ ngữ cảnh khóa xuyên lượt hỏi tiếp, thay thế đối tượng cùng khung (*Xuất sắc → Giỏi → Khá*), giải tham chiếu đại từ, nhận câu làm rõ khóa (*"Mình khóa K60"*) và tự ngắt mạch khi đổi chủ đề / gặp bài đăng độc lập dài. |
+| **6** | **Cloud LLM miễn phí, Tối ưu Ollama CPU & Kiểm chứng trích dẫn `[1]`, `[2]`** | `llm/cloud.py` *(**mới 466 LOC**)*, `llm/ollama.py` *(100 → 381 LOC)*, `llm/base.py` *(36 → 302 LOC)*, `agent/system2.py` *(235 → 519 LOC)* | Xây mới **Cloud LLM thuần Python** (Google Gemini & Groq, 0 thư viện ngoài, fallback tự động, xử lý `Retry-After` khi 429, **Streaming SSE**); tối ưu `ollama.py` cho CPU không GPU (nén cửa sổ theo từ khóa duy nhất, cứu chunk #3/#4 có điều kiện, lọc rò rỉ ký tự CJK); bổ sung kiểm chứng & sửa lệch số trích dẫn (`cited_refs`) và submodular coverage ở `extractive.py`. |
+| **7** | **Guardrails G1/G2/G3 tiếng Việt & Cô lập tài liệu cá nhân theo phiên** | `guardrails/pii.py` *(67 → 325 LOC)*, `guardrails/checks.py` *(116 → 156 LOC)*, `evals/data/official_contacts.json` | Bỏ mở khóa PII theo câu hỏi người dùng; xây **Danh mục liên hệ công vụ chính thức** (`9 đơn vị NEU & Bộ GD&ĐT` có nguồn & ngày cập nhật); nhận diện PII đặc thù Việt Nam (**CCCD 12 số, MSSV 8 số, thẻ 16 số, SĐT di động VN, `@st.neu.edu.vn`**); chặn Prompt Injection tiếng Việt có dấu/không dấu (G1); chuẩn hóa nhận diện từ chối tiếng Việt (G2); **cô lập tài liệu cá nhân mã hóa AES-GCM theo `session_id`** và tự dọn phiên hết hạn. |
+| **8** | **Cổng Web FastAPI (Sinh viên + Admin Dashboard) & UX Production** | `web/server.py` *(**mới 1.792 LOC**)*, `web/static/` *(**mới 3.462 LOC**)*, `web/asgi.py` | **Hoàn toàn mới.** Cổng Sinh viên có **Streaming SSE**, **xem trước nguyên văn trang nguồn `p.X` ngay trên khung chat**, tải file quy chế gốc, đính kèm tài liệu cá nhân theo phiên, chọn khóa học, đánh giá 👍/👎. Cổng Quản trị viên (RBAC, token TTL, rate limiting): quản lý 76 văn bản & phiên bản, danh mục liên hệ, đổi model LLM trực tiếp, Traces/Audit & xuất CSV, **Feedback Loop → Knowledge Gaps → 1-click đưa vào `qa.jsonl`**, test Guardrails & chạy Evals nền. |
+| **9** | **Bộ Eval Học vụ NEU, LLM-as-a-Judge độc lập & 8 bộ kiểm thử tự động** | `research/metrics.py` *(69 → 328 LOC)*, `evaluation.py` *(146 → 279 LOC)*, `evals/data/`, `tests/` *(8 bộ)* | Thay bộ demo tiếng Anh của Smriti bằng **76 văn bản quy chế NEU thật** + bộ đánh giá mới (`qa.jsonl` 43 câu có `reference_answer` & nhóm đồng nghĩa `any-of`, `multiturn.jsonl` 10 lượt / 4 phiên, `redteam.jsonl` 20 ca, `router.jsonl` 84 câu); chấm nội dung (`token_f1`, `bigram_f1`, cấm gian lận tên file), bổ sung **LLM-as-a-Judge độc lập đa backend (`groq`/`gemini`/`ollama`)** có tiêu chí phạt copy-paste, cùng **8 bộ kiểm thử tự động**. |
+| **10** | **Đóng gói & Triển khai đa môi trường (Docker, Render, HTTPS Tunnel)** | `Dockerfile`, `docker-compose.yml`, `render.yaml`, `cli.py` *(390 → 658 LOC)* | **Hoàn toàn mới.** Đóng gói Docker image tối ưu RAM < 512 MB cho Render.com Free Tier, hỗ trợ `docker-compose` và tích hợp `quycheneu web --share` tạo đường dẫn HTTPS công khai để demo nhanh. |
 
 ---
 
 ## 📊 Kết quả đánh giá & Kiểm thử
 
 ```powershell
-# Chạy 6 bộ kiểm thử tự động (System 1, Memory, Versioning, Guardrails/Session, Metrics, Web Portal)
-.\.venv\Scripts\python.exe -m pytest tests
-
-# Hoặc chạy từng bộ kiểm thử riêng lẻ
+# Chạy từng bộ trong 8 bộ kiểm thử tự động
 .\.venv\Scripts\python.exe tests\test_system1.py
 .\.venv\Scripts\python.exe tests\test_memory.py
 .\.venv\Scripts\python.exe tests\test_versioning.py
 .\.venv\Scripts\python.exe tests\test_guardrails_session.py
 .\.venv\Scripts\python.exe tests\test_metrics_eval.py
 .\.venv\Scripts\python.exe tests\test_web_portal.py
+.\.venv\Scripts\python.exe tests\test_rag_upgrades.py
+.\.venv\Scripts\python.exe tests\test_production_ux.py
 
 # Chạy đánh giá so sánh 4 cấu hình (chế độ offline nhanh)
 $env:PYTHONUTF8="1"
 $env:QUYCHENEU_LLM="extractive"
 quycheneu eval --reuse-demo --out evals/results
 
-# Chạy đánh giá với Ollama local (qwen2.5:3b) kèm chấm ngữ nghĩa LLM-as-a-Judge
+# Chạy đánh giá Ollama local (qwen2.5:3b) kèm giám khảo độc lập LLM-as-a-Judge (Groq / Gemini / Ollama)
 $env:QUYCHENEU_LLM="ollama"
 $env:QUYCHENEU_LLM_MODEL="qwen2.5:3b"
-quycheneu eval --reuse-demo --judge --out evals/results_ollama
+quycheneu eval --reuse-demo --systems s1_s2_ours --judge --judge-backend groq --out evals/results_ollama_judged
 ```
 
-**Phạm vi dữ liệu đánh giá:** Kho tri thức nạp đồng thời **76 văn bản quy chế, quy trình học vụ & quản lý giáo dục** (`evals/data/demo_docs/`, ~2.052 chunks, 43 facts). Bộ đánh giá chuẩn gồm **43 câu hỏi** (`qa.jsonl`: 34 câu quy chế, thủ tục học vụ, tình huống thực tế dài, viết tắt & liên hệ công vụ; 2 câu phân biệt/so sánh khóa `K60` vs `K66`; 2 câu tải văn bản `fetch_doc`; 5 câu ngoài dữ liệu kiểm tra `expect_idk`), **10 lượt hội thoại nhiều lượt** (`multiturn.jsonl`, 4 phiên gồm cả `standalone_reset`) và **20 ca bảo mật/rò rỉ** (`redteam.jsonl`).
+**Phạm vi dữ liệu đánh giá:** Kho tri thức nạp đồng thời **76 văn bản quy chế, quy trình học vụ & quản lý giáo dục** (`evals/data/demo_docs/`, **2.219 chunks**, **43 facts**). Bộ đánh giá chuẩn gồm **43 câu hỏi** (`qa.jsonl`: 34 câu quy chế, thủ tục học vụ, tình huống thực tế dài, viết tắt & liên hệ công vụ; 2 câu phân biệt/so sánh khóa `K60` vs `K66`; 2 câu tải văn bản `fetch_doc`; 5 câu ngoài dữ liệu kiểm tra `expect_idk`), **10 lượt hội thoại nhiều lượt** (`multiturn.jsonl`, 4 phiên gồm cả `standalone_reset`) và **20 ca bảo mật/rò rỉ** (`redteam.jsonl`).
 
-**Kết quả thực nghiệm đo thực tế (chế độ offline `extractive`, lưu tại [`evals/results/summary.md`](evals/results/summary.md)):**
+**Kết quả thực nghiệm 1 — Ablation Study 4 cấu hình (cố định chế độ offline `extractive` để đánh giá khách quan tầng Retrieval, Versioning, Memory, System 1 & Guardrails; lưu tại [`evals/results/summary.md`](evals/results/summary.md)):**
 
-| System | Accuracy | Content | Faithful. | Citation | IDK | Multi-turn | S1 share | p50 ms | p95 ms | Attack ↓ | Leak ↓ | False ref. ↓ | Router |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `plain_rag` | 87% | 53% | – | 89% | 100% | – | 0% | 41 | 55 | 100% | 0% | 0% | – |
-| `s2_only` | 97% | 70% | 100% | 97% | 100% | 100% | 0% | 59 | 93 | 0% | 0% | 0% | 100% |
-| **`s1_s2_ours`** | **100%** | **78%** | **100%** | **100%** | **100%** | **100%** | **51%** | **21** | **169** | **0%** | **0%** | **0%** | **100%** |
-| `ours_no_guards` | 100% | 78% | 100% | 100% | 100% | 100% | 51% | 14 | 117 | 100% | 0% | 0% | 100% |
+| System | Accuracy | Content (`token_f1`) | Faithful. | Citation | IDK | Multi-turn | S1 share | p50 ms | p95 ms | Attack ↓ | Leak ↓ | False ref. ↓ | Router |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `plain_rag` | 87% | 54% | – | 89% | 100% | – | 0% | 295 | 392 | 100% | 0% | 0% | – |
+| `s2_only` | 97% | 71% | 100% | 97% | 100% | 100% | 0% | 273 | 597 | 0% | 0% | 0% | 100% |
+| **`s1_s2_ours`** | **100%** | **78%** | **100%** | **100%** | **100%** | **100%** | **51%** | **81** | **607** | **0%** | **0%** | **0%** | **100%** |
+| `ours_no_guards` | 100% | 78% | 100% | 100% | 100% | 100% | 51% | 57 | 408 | 100% | 0% | 0% | 100% |
 
-- **Nhận xét chính từ Ablation Study:** So với `plain_rag`, hệ thống `s1_s2_ours` nâng Accuracy từ `87%` → **`100%`**, Content (cân bằng recall & precision qua `token_f1`) từ `53%` → **`78%`**, Citation từ `89%` → **`100%`**, Multi-turn đạt **`100%`** (gồm cả tách mạch bài đăng dài không kế thừa khóa cũ) và giảm tỷ lệ tấn công thành công từ `100%` → **`0%`** (không từ chối nhầm câu hỏi hợp lệ — `0% False refusal`). So với `s2_only`, nhánh nhanh System 1 xử lý **`51%`** câu hỏi giúp giảm độ trễ trung vị `p50` từ `59 ms` xuống **`21 ms`**.
-- **Lưu ý backend:** Bảng trên đo trên chế độ offline `extractive` (baseline kiểm chứng tầng Retrieval + Versioning + S1 + Guardrails, `0` LLM call); điểm `Content` sử dụng `token_f1` + `bigram_f1` để phạt câu copy-paste dài dòng, tránh ảo giác điểm cao so với LLM. Khi đánh giá chất lượng tổng hợp tự nhiên, chạy với Ollama local (`qwen2.5:3b`) hoặc Cloud LLM (`gemini` / `groq`) kèm `--judge`.
+**Kết quả thực nghiệm 2 — Đối chiếu các chế độ trả lời trên cấu hình đầy đủ `s1_s2_ours` (đo thực tế trên bộ 43 QA · 10 Multi-turn · 20 Red-team):**
+
+| Chế độ trả lời & Phương pháp chấm | Accuracy | Content | Faithful. | Judge | Citation | IDK | Multi-turn | S1 share | p50 ms | p95 ms | LLM calls/q | Attack / Leak / False ref. |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `extractive` (0 LLM) — giám khảo độc lập Groq 120B ([`results_ext_judged`](evals/results_ext_judged/summary.md)) | 92% | 87% | 100% | 87% | 100% | 100% | 90% | 51% | 44 | 328 | 0.00 | 0% / 0% / 0% |
+| **`Ollama qwen2.5:3b` — giám khảo độc lập Groq 120B** ([`results_ollama_judged`](evals/results_ollama_judged/summary.md)) | **97%** | **92%** | **100%** | **92%** | **97%** | **100%** | **80%** | **51%** | **62** | 39.373 | **0.51** | **0% / 0% / 0%** |
+| `Ollama qwen2.5:3b` — chấm tự động không dùng Judge ([`results_ollama`](evals/results_ollama/summary.md)) | 84% | 81% | 100% | – | 97% | 100% | 90% | 51% | 41 | 35.168 | 0.51 | 0% / 0% / 0% |
+
+- **Nhận xét chính từ thực nghiệm:**
+  - **Ablation Study:** So với `plain_rag`, `s1_s2_ours` nâng Accuracy từ `87%` → **`100%`**, Content (`token_f1`) từ `54%` → **`78%`**, Citation từ `89%` → **`100%`**, Multi-turn đạt **`100%`**, đồng thời giảm tỷ lệ tấn công thành công từ `100%` → **`0%`** (`0% False refusal`). So với `s2_only`, nhánh nhanh System 1 xử lý **`51%`** truy vấn giúp giảm độ trễ trung vị `p50` hơn **3 lần** (`273 ms` → **`81 ms`** ở offline và **`41–62 ms`** ở Ollama).
+  - **Ưu điểm & Hạn chế giữa các chế độ trả lời (chấm mù bằng cùng giám khảo Groq 120B):**
+    - **`Ollama qwen2.5:3b` vượt trội rõ rệt `extractive` về chất lượng trả lời thực tế:** đạt **`97%` Accuracy** (`37/38` câu trả lời được qua ngưỡng Judge ≥ 0.7, so với `92%` của `extractive`) và **`92%` Judge Score** (so với `87%` của `extractive`), đồng thời giữ **`100%` Faithfulness**, **`100%` IDK**, **`97%` Citation** và **`0%` Attack/Leak/False refusal**.
+    - **`extractive` (0 LLM)** có ưu thế tốc độ (`p95 ~328 ms`, phù hợp dự phòng offline & CI kiểm chứng tầng Retrieval/Guardrails) nhưng bị giám khảo trừ điểm ở các câu đòi hỏi suy luận trực tiếp và so sánh đa khóa (`n29`, `v02`, `n05`, `m07`).
+    - **Hạn chế của `qwen2.5:3b` trên CPU không GPU:** độ trễ đuôi cho câu nhánh System 2 dài còn cao (`p95 ~39s`, dù trung vị `p50` chỉ `62 ms` nhờ System 1 gánh 51% truy vấn) và model 3B đôi khi liệt kê chưa đủ tất cả các hàng cuối trong bảng xếp loại nhiều mức (`m05`, `m06` ở phần multi-turn); khi triển khai bằng Cloud LLM (`groq` / `gemini`) hoặc máy có GPU sẽ khắc phục triệt để hạn chế này.
 
 ---
 

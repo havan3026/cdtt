@@ -35,8 +35,10 @@ experiments/results/
 /data-demo/
 /quycheneu-demo/
 
-# Private, local-only documents (synopsis, deck, archives)
+# Private, local-only documents (synopsis, deck, archives, Word reports & lock files)
 docs/SYNOPSIS.md
 docs/synopsis/
 docs/*.zip
+docs/*.docx
+~$*
 *.zip
