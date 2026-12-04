@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -140,9 +142,13 @@ def test_student_portal_and_admin_rbac():
     assert client.get("/api/admin/audit").status_code == 200
 
     # 7. Admin Evals & Guardrails live sandbox
-    ev = client.get("/api/admin/evals").json()
-    assert ev["counts"]["qa"] >= 32
-    assert any(r["system"] == "s1_s2_ours" for r in ev["results"])
+    with TemporaryDirectory() as eval_dir, patch("quycheneu.web.server.EVAL_RESULTS_DIR", Path(eval_dir)):
+        ev = client.get("/api/admin/evals").json()
+        assert ev["counts"]["qa"] >= 32
+        assert ev["results"] == []
+        summary = [{"system": "s1_s2_ours"}]
+        (Path(eval_dir) / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+        assert client.get("/api/admin/evals").json()["results"] == summary
 
     gtest = client.post(
         "/api/admin/guardrails/test",

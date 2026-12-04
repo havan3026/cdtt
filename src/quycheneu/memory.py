@@ -731,10 +731,9 @@ class ConversationMemory:
 
     def record(self, question: str, resolved_question: str, answer: Answer) -> None:
         """Store a completed turn (skipping blocked prompt-injection attempts and IDK abstentions)."""
-        from quycheneu.agent.system2 import _is_abstention
-        from quycheneu.guardrails import IDK
+        from quycheneu.guardrails import is_abstention_text
 
-        if answer.path == "BLOCKED" or answer.text.strip() == IDK or _is_abstention(answer.text):
+        if answer.path == "BLOCKED" or is_abstention_text(answer.text):
             return
         turn = Turn(
             question=question.strip(),

@@ -115,18 +115,21 @@ _META_368 = VersionMetadata(
     related_doc="712/QĐ-ĐHKTQD",
 )
 
+QD_712_FIRST_COHORT = 67
+
 _META_712 = VersionMetadata(
     doc_number="712/QĐ-ĐHKTQD",
     issued_date="2025-06-03",
     effective_date="2025-06-03",
     audience="Đại học chính quy",
-    cohort_from=63,
+    cohort_from=QD_712_FIRST_COHORT,
     cohort_to=99,
     validity_status="active",
     relation_type="replaces",
     related_doc="368/QĐ-ĐHKTQD, 1155/QĐ-ĐHKTQD",
     note=(
-        "Quy chế đào tạo hiện hành (2025) áp dụng cho sinh viên từ khóa K63 trở đi (bao gồm K63, K64, K65, K66, K67). "
+        "Theo CV 1211, quy chế đào tạo năm 2025 áp dụng từ khóa K67. "
+        "Riêng mục 4 và 5 của CV 1211 được vận dụng theo hướng có lợi cho cả K66 trở về trước. "
         "Xếp loại tốt nghiệp theo điểm trung bình tích lũy thang điểm 4 chia làm 4 mức (đã bỏ mức Trung bình khá so với K54–K62): "
         "Xuất sắc (từ 3,60 đến 4,00), Giỏi (từ 3,20 đến 3,59), Khá (từ 2,50 đến 3,19) và Trung bình (từ 2,00 đến 2,49)."
     ),
@@ -137,11 +140,8 @@ _META_1211 = VersionMetadata(
     issued_date="2025-06-03",
     effective_date="2025-06-03",
     audience="Đại học chính quy",
-    cohort_from=63,
-    cohort_to=99,
     validity_status="active",
-    relation_type="amends",
-    related_doc="712/QĐ-ĐHKTQD",
+    note="Công bố QĐ 712; mục 4 và 5 có phạm vi chuyển tiếp đến K66 trở về trước.",
 )
 
 KNOWN_VERSIONS: dict[str, VersionMetadata] = {
@@ -165,9 +165,7 @@ KNOWN_VERSIONS: dict[str, VersionMetadata] = {
         issued_date="2022-04-28",
         effective_date="2022-04-28",
         audience="Đại học chính quy (Tổ chức thi kết thúc học phần)",
-        validity_status="amended",
-        relation_type="amended_by",
-        related_doc="1326/QĐ-ĐHKTQD",
+        validity_status="active",
     ),
     "qd_quy_dinh_thi_ket_thuc_hoc_phan": VersionMetadata(
         doc_number="830/QĐ-ĐHKTQD",
@@ -412,7 +410,9 @@ KNOWN_VERSIONS: dict[str, VersionMetadata] = {
         issued_date="2023-04-06",
         effective_date="2023-04-06",
         audience="Đại học chính quy (Mô hình dạy và học Lecture/Seminar)",
-        validity_status="active",
+        validity_status="superseded",
+        relation_type="replaced_by",
+        related_doc="712/QĐ-ĐHKTQD",
     ),
 
     # ---- 7. Chương trình AEP & Đào tạo Thạc sĩ ----
@@ -518,7 +518,8 @@ _DOC_NUM_RE = re.compile(
 _PROC_SHEET_RE = re.compile(r"^(\d{1,2})\.\s*(.+)$")
 _COHORT_RANGE_RE = re.compile(r"\bK(\d{2})\s*[-–_]\s*K?(\d{2})\b", _I)
 _COHORT_OPEN_RE = re.compile(r"\bK(\d{2})\s*(?:trở đi|trodi|trở lên)\b", _I)
-_COHORT_QUERY_RE = re.compile(r"\b(?:khóa\s*k?|k)(\d{2})\b", _I)
+_COHORT_QUERY_RE = re.compile(r"\b(?:kh[oó]a|khoá)\s*(20(?:1[2-9]|2[0-6]))\b"
+                              r"|\b(?:(?:kh[oó]a|khoá)\s*k?|k)(\d{2})\b", _I)
 _DATE_RE = re.compile(r"(\d{1,2})[./-](\d{1,2})[./-](20\d{2})")
 _YEAR_RE = re.compile(r"\b(20\d{2})\b")
 
@@ -648,10 +649,10 @@ def extract_version_metadata(title: str, text: str = "") -> VersionMetadata:
 
 
 def detect_cohorts(question: str) -> list[int]:
-    """Trích xuất danh sách các khóa sinh viên (ví dụ 'K60', 'khóa 66' -> [60, 66]) trong câu hỏi."""
+    """Trích xuất khóa theo số K hoặc năm nhập học đã biết (K54 = 2012, K67 = 2025)."""
     out: list[int] = []
     for m in _COHORT_QUERY_RE.finditer(question):
-        c = int(m.group(1))
+        c = int(m[1]) - 1958 if m[1] else int(m[2])
         if 45 <= c <= 80 and c not in out:
             out.append(c)
     return out
@@ -659,8 +660,20 @@ def detect_cohorts(question: str) -> list[int]:
 
 def detect_explicit_doc_or_year(question: str) -> tuple[str | None, str | None]:
     """Trả về (doc_number_digits, year_str) nếu câu hỏi chỉ đích danh số quyết định hoặc năm ban hành."""
-    m_doc = re.search(r"\b(?:quyết định|qđ|qd|thông tư|công văn)\s*(?:số\s*)?(\d{2,4})\b", question, _I)
-    doc_digits = m_doc.group(1) if m_doc else None
-    m_yr = re.search(r"\b(201\d|202\d)\b", question)
-    yr = m_yr.group(1) if m_yr else None
-    return doc_digits, yr
+    numbers = detect_document_numbers(question)
+    m_yr = re.search(r"\b(201\d|202\d)\b", _COHORT_QUERY_RE.sub(" ", question))
+    return (numbers[0] if numbers else None), (m_yr.group(1) if m_yr else None)
+
+
+def detect_document_numbers(question: str) -> tuple[str, ...]:
+    """Return explicit regulatory identifiers in order, excluding years and other bare numbers."""
+    from quycheneu.storage.db import strip_accents
+
+    normalized = strip_accents(question).lower()
+    matches = re.findall(
+        r"\b(quyet dinh|quy che|qd|thong tu|cong van|cv|tt)\s*"
+        r"(?:so\s+)?(?:moi\s+|cu\s+)?(\d{1,4})\b",
+        normalized,
+    )
+    return tuple(dict.fromkeys(number for prefix, number in matches
+                               if prefix != "quy che" or not re.fullmatch(r"20[0-3]\d", number)))

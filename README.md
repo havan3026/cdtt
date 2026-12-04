@@ -72,8 +72,12 @@ Trình duyệt sẽ tự mở cổng web tại **http://127.0.0.1:8000**:
 ### Cách 2: Chạy bằng Docker Compose (Web Portal + Ollama cục bộ)
 ```powershell
 copy .env.example .env             # Chỉnh cấu hình nếu cần
-docker compose up --build
+docker compose up -d --build
+docker compose exec ollama ollama pull qwen2.5:3b
+docker compose restart web
 ```
+Cần tải model vào container ở lần chạy đầu tiên với Ollama hoặc khi đổi model (thay `qwen2.5:3b` bằng giá trị `QUYCHENEU_LLM_MODEL`). Sau khi tải xong, khởi động lại `web` để thoát chế độ offline dự phòng. Model được lưu trong volume `quycheneu_ollama_models`.
+
 Cổng web chạy mặc định tại **http://localhost:7860** (kèm healthcheck `/api/public/info`). Dự án cũng đi kèm [`Dockerfile`](Dockerfile) và [`render.yaml`](render.yaml) sẵn sàng triển khai 24/7 trên Render.com / Hugging Face Spaces / Railway (chế độ `extractive` hoặc kết nối `gemini` / `groq` qua `QUYCHENEU_API_KEY`).
 
 ---

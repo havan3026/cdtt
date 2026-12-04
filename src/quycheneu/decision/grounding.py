@@ -91,6 +91,16 @@ _VI_CONNECTIVES = frozenset({
 
 _SIG_NUM = re.compile(r"(?<!\w)(?:\d{2,}(?:[.,]\d+)?|\d+[.,]\d+)(?!\w)")
 _ANY_NUM = re.compile(r"(?<!\w)\d+(?:[.,]\d+)?(?!\w)")
+_QUANTITY = re.compile(
+    r"\b(\d+(?:[.,]\d+)?|một|hai|ba|bốn|năm|sáu|bảy|tám|chín|mười)\s*"
+    r"(%|phần trăm\b|(?:tín chỉ|tin chi|tháng|thang|ngày|ngay|tuần|tuan|giờ|gio|tiết|tiet|lần|nam|năm)\b)"
+)
+_VI_NUMERAL = {"một": "1", "hai": "2", "ba": "3", "bốn": "4", "năm": "5", "sáu": "6",
+               "bảy": "7", "tám": "8", "chín": "9", "mười": "10"}
+_PERSONAL_LEAVE = re.compile(
+    r"\bnghi hoc tam thoi\b.{0,130}\b(?:ly do|viec|nhu cau) (?:ca nhan|rieng)\b"
+    r".{0,90}?\b(?:(khong)\s+)?(?:duoc|bi)?\s*tinh vao (?:tong )?thoi gian hoc\b"
+)
 
 
 def _norm_num_val(raw: str) -> str:
@@ -101,18 +111,46 @@ def _norm_num_val(raw: str) -> str:
         return s.lstrip("0") or "0"
 
 
+def _quantities(text: str) -> set[tuple[str, str]]:
+    return {
+        (_VI_NUMERAL.get(number) or _norm_num_val(number), "%" if unit == "phần trăm" else strip_accents(unit))
+        for number, unit in _QUANTITY.findall(text.lower())
+    }
+
+
+def compatible_constraints(claim: str, evidence: list[str]) -> bool:
+    """Check explicit quantities and known conditional polarity independently of ML similarity."""
+    # Check this specific conditional rule before word overlap can accept the opposite polarity.
+    leave_claim = _PERSONAL_LEAVE.search(strip_accents(claim).lower())
+    if leave_claim:
+        source_polarities = {
+            bool(match.group(1))
+            for text in evidence
+            for sentence in split_sentences(text)
+            for match in _PERSONAL_LEAVE.finditer(strip_accents(sentence).lower())
+        }
+        if source_polarities and bool(leave_claim.group(1)) not in source_polarities:
+            return False
+    claim_quantities = _quantities(claim)
+    if claim_quantities and not _quantity_passages(claim_quantities, evidence):
+        return False
+    numbers = {_norm_num_val(m) for m in _SIG_NUM.findall(claim)} - {number for number, _ in claim_quantities}
+    return not numbers or numbers <= {_norm_num_val(m) for m in _ANY_NUM.findall("\n".join(evidence))}
+
+
+def _quantity_passages(quantities: set[tuple[str, str]], evidence: list[str]) -> list[str]:
+    """Require all quantities of a single claim to appear together in one passage."""
+    return [text for text in evidence if quantities <= _quantities(text)]
+
+
 def lexical_coverage(claim: str, evidence: list[str]) -> float:
+    if not compatible_constraints(claim, evidence):
+        return 0.0
     claim_toks = norm_set(claim) - {t[:5] for t in _VI_CONNECTIVES}
     if not claim_toks:
         return 1.0
-    ev_joined = "\n".join(evidence)
-    # Reject hallucinated multi-digit numbers / decimals (e.g. "28 triệu đến 35 triệu") absent from evidence,
-    # while normalizing decimal/leading-zero formatting ("3,60" == "3.6", "4,00" == "4", "03" == "3").
-    c_nums = {_norm_num_val(m) for m in _SIG_NUM.findall(claim)}
-    if c_nums:
-        e_nums = {_norm_num_val(m) for m in _ANY_NUM.findall(ev_joined)}
-        if not (c_nums <= e_nums):
-            return 0.0
+    quantities = _quantities(claim)
+    ev_joined = "\n".join(_quantity_passages(quantities, evidence) if quantities else evidence)
     cov = len(claim_toks & norm_set(ev_joined)) / len(claim_toks)
     if is_diacritic_sparse(claim):
         ascii_conn = {strip_accents(t)[:5] for t in _VI_CONNECTIVES}
@@ -189,6 +227,9 @@ class Grounder:
 
     def signals(self, claims: list[str], evidence: list[str]) -> list[dict]:
         sig = [{"lexical": lexical_coverage(c, evidence)} for c in claims]
+        if self.rule != "lexical":
+            for signal, claim in zip(sig, claims):
+                signal["constraints"] = compatible_constraints(claim, evidence)
         if self.rule in ("nli", "hybrid"):
             for s, n in zip(sig, nli_signals(claims, evidence, self.nli_model)):
                 s.update(n)
@@ -198,6 +239,8 @@ class Grounder:
         return sig
 
     def decide(self, signal: dict) -> Decision:
+        if not signal.get("constraints", True):
+            return Decision("no", 1.0, {"yes": 0.0, "no": 1.0})
         t = self.thresholds
         if self.rule == "lexical":
             score = signal["lexical"]

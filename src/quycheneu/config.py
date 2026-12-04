@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -22,7 +23,11 @@ def load_dotenv(path: Path | None = None, *, override: bool = False) -> None:
                 continue
             key, val = line.split("=", 1)
             key = key.strip()
-            val = val.strip().strip('"').strip("'")
+            val = val.strip()
+            quoted = re.fullmatch(r"""(["'])(.*?)\1\s*(?:#.*)?""", val)
+            val = quoted[2] if quoted else re.split(r"\s+#", val, maxsplit=1)[0].rstrip()
+            if val.startswith("#") and not quoted:
+                val = ""
             if not key:
                 continue
             if override or key not in os.environ:
@@ -127,6 +132,7 @@ class Settings:
     memory_turns: int = field(default_factory=lambda: int(_env("MEMORY_TURNS", "5")))
     # System-2 tools chosen by System 1 per intent. False = search only (+ graph for 'connect').
     agent_tools: bool = field(default_factory=lambda: _env("AGENT_TOOLS", "1") not in ("0", "false", "no"))
+    retry_abstentions: bool = field(default_factory=lambda: _env("RETRY_ABSTENTIONS", "0") not in ("0", "false", "no"))
     # Passphrase that unlocks the encrypted vault. Never commit it.
     passphrase: str | None = field(default_factory=lambda: os.environ.get("QUYCHENEU_PASSPHRASE"))
     tracing: str = field(default_factory=lambda: _env("TRACING", "off"))  # "off" | "phoenix"

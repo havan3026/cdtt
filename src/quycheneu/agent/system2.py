@@ -16,7 +16,8 @@ from quycheneu.decision.base import DecisionEngine
 from quycheneu.decision.facts_match import fact_score, qualifiers_conflict
 from quycheneu.decision.text import norm_set, overlap_f1
 from quycheneu.graph import KnowledgeGraph
-from quycheneu.guardrails import filter_chunks, split_answer
+from quycheneu.guardrails import filter_chunks, is_abstention_text, split_answer
+from quycheneu.guardrails.pii import email_addresses
 from quycheneu.library import detect_semester
 from quycheneu.llm.base import Reasoner
 from quycheneu.observability import Tracer
@@ -25,19 +26,6 @@ from quycheneu.types import Chunk, Fact, GuardVerdict
 
 _CITE_GROUP = re.compile(r"[\[【](?:(?:nguồn|source)\s*)?(\d+(?:\s*[,;]\s*\d+)*)[\]】]", re.IGNORECASE)
 _NUM_TOKEN = re.compile(r"\d+(?:[.,]\d+)?")
-_ABSTENTION_PHRASES = (
-    "i don't know",
-    "don't know based on",
-    "không thể xác định",
-    "không tìm thấy thông tin",
-    "chưa tìm thấy thông tin",
-    "không có thông tin",
-    "không có quy định cụ thể",
-    "không đề cập",
-    "không đủ căn cứ",
-    "chưa đủ căn cứ",
-    "không biết",
-)
 MULTI_QUERY_INTENTS = {"explain", "compare", "exam_prep", "connect", "other"}
 LOCAL_MULTI_QUERY_INTENTS = {"compare", "exam_prep", "connect"}
 
@@ -135,13 +123,6 @@ def _scope(filters: dict) -> str:
     return ", ".join(f"{name}={value}" for name, value in filters.items()) or "all documents"
 
 
-def _is_abstention(text: str) -> bool:
-    low = text.strip().lower()
-    if not low:
-        return True
-    return any(p in low for p in _ABSTENTION_PHRASES)
-
-
 def _norm_nums(text: str) -> set[str]:
     out: set[str] = set()
     for n in _NUM_TOKEN.findall(text):
@@ -197,12 +178,22 @@ def cited_refs(text: str, chunks: list[Chunk], *, max_fallback: int = 3) -> list
     like tagging a `[2]` p.13 fact with `[1]` p.12), or infer supporting chunks if tags were omitted.
     Abstention / IDK answers always return `[]`.
     """
-    if not chunks or _is_abstention(text):
+    if not chunks or is_abstention_text(text):
         return []
 
     refs: list[str] = []
     sentences = split_answer(text)
     for sent in sentences:
+        emails = email_addresses(sent)
+        if emails:
+            # Cite the passage containing the exact address, even if the model omitted its tag.
+            for email in sorted(emails):
+                matching = [ch for ch in chunks if email in email_addresses(ch.text)]
+                if matching:
+                    ref = max(matching, key=lambda ch: _chunk_support_score(sent, ch)).ref
+                    if ref not in refs:
+                        refs.append(ref)
+            continue
         groups = _CITE_GROUP.findall(sent)
         if not groups:
             continue
@@ -260,7 +251,7 @@ def cited_refs(text: str, chunks: list[Chunk], *, max_fallback: int = 3) -> list
             scored.append((score, -idx, ch))
 
     if not scored:
-        return [chunks[0].ref]
+        return []
 
     scored.sort(key=lambda x: (-x[0], -x[1]))
     best_score = scored[0][0]
@@ -286,6 +277,7 @@ class AgentState(TypedDict, total=False):
     cohort: int | None
     on_token: object
     skip_if_top_ids: tuple[int, ...] | None
+    retry_from: list[Chunk] | None
     extra_chunks: list[Chunk] | None
     tracer: Tracer
     search_tool: str
@@ -335,13 +327,15 @@ class System2Agent:
 
     def run(self, question: str, tracer: Tracer, *, intent: str = "other", widen: bool = False,
             history: str = "", session_id: str | None = None,
-            cohort: int | None = None, on_token=None,
-            skip_if_top_ids: tuple[int, ...] | None = None,
+             cohort: int | None = None, on_token=None,
+             skip_if_top_ids: tuple[int, ...] | None = None,
+             retry_from: list[Chunk] | None = None,
             extra_chunks: list[Chunk] | None = None) -> Draft:
         out = self.graph.invoke({"question": question, "intent": intent, "widen": widen,
                                  "history": history, "session_id": session_id,
                                  "cohort": cohort, "on_token": on_token,
                                  "skip_if_top_ids": skip_if_top_ids,
+                                 "retry_from": retry_from,
                                  "extra_chunks": extra_chunks,
                                  "tracer": tracer})
         chunks, text = out["chunks"], out["text"]
@@ -349,7 +343,7 @@ class System2Agent:
 
     # ---- nodes -------------------------------------------------------------------------------
     def _plan(self, s: AgentState) -> AgentState:
-        from quycheneu.versioning import detect_cohorts
+        from quycheneu.versioning import detect_cohorts, detect_document_numbers
 
         question, intent, widen = s["question"], s["intent"], s["widen"]
         with s["tracer"].span("s2.plan") as span:
@@ -363,7 +357,8 @@ class System2Agent:
                 if getattr(self.reasoner, "name", "") == "ollama"
                 else MULTI_QUERY_INTENTS
             )
-            if not widen and intent in allowed_intents and len(detect_cohorts(question)) <= 1:
+            if (not widen and intent in allowed_intents and len(detect_cohorts(question)) <= 1
+                    and len(detect_document_numbers(question)) <= 1):
                 queries = _sanitize_planned_queries(question, self.reasoner.plan_queries(question))
                 if question not in queries:
                     queries.append(question)
@@ -384,7 +379,7 @@ class System2Agent:
                 "step": 1, "k": self.top_k * (2 if widen else 1), "pool": {}, "verdicts": []}
 
     def _act(self, s: AgentState) -> AgentState:
-        from quycheneu.versioning import detect_cohorts
+        from quycheneu.versioning import detect_cohorts, detect_document_numbers
 
         pool, filters = dict(s["pool"]), s["filters"]
         scope = _scope(filters)
@@ -392,17 +387,46 @@ class System2Agent:
         session_id = s.get("session_id")
         cohort = s.get("cohort")
         q_cohorts = detect_cohorts(s["question"])
+        doc_numbers = detect_document_numbers(s["question"])
+        if len(doc_numbers) > 1:
+            per_document = []
+            doc_filters = {name: value for name, value in filters.items() if name != "kind"}
+            for number in doc_numbers:
+                with s["tracer"].span("s2.tool.search", doc_number=number) as span:
+                    hits = self.db.search(s["question"], k=max(2, s["k"] // len(doc_numbers)),
+                                          doc_number=number, kind="library", session_id=session_id,
+                                          **doc_filters)
+                    span["detail"] = f"Văn bản {number}: {len(hits)} đoạn"
+                    per_document.append(hits)
+            # Interleave so a longer or higher-scoring document cannot consume the prompt alone.
+            for position in range(max((len(hits) for hits in per_document), default=0)):
+                for hits in per_document:
+                    if position < len(hits):
+                        chunk = hits[position]
+                        pool.setdefault(chunk.id, chunk)
+            return {"pool": pool}
         # If the user compares multiple cohorts (e.g. "K60 và K66 khác nhau thế nào?"), retrieve for each cohort!
         if len(q_cohorts) > 1:
             per_k = max(2, s["k"] // len(q_cohorts))
             base_q = s["question"]
+            per_cohort = []
             for c_target in q_cohorts:
                 c_label = f"{scope}, cohort=K{c_target}"
                 with s["tracer"].span(f"s2.tool.{tool}", query=base_q, **filters) as span:
                     hits = self.db.search(base_q, k=per_k, session_id=session_id, cohort=c_target, **filters)
+                    if not doc_numbers:
+                        # Reserve room for a cohort-bound provision and keep the general search as well.
+                        scoped = self.db.search(base_q, k=1, session_id=session_id, cohort=c_target,
+                                                cohort_scoped=True, **filters)
+                        if scoped:
+                            hits = (scoped + [chunk for chunk in hits if chunk.id != scoped[0].id])[:per_k]
                     span["detail"] = f"'{base_q}' [{c_label}] → {len(hits)} hits"
-                for c in hits:
-                    pool.setdefault(c.id, c)
+                per_cohort.append(hits)
+            for position in range(max(map(len, per_cohort))):
+                for hits in per_cohort:
+                    if position < len(hits):
+                        chunk = hits[position]
+                        pool.setdefault(chunk.id, chunk)
             return {"pool": pool}
 
         hit_counts: dict[int, int] = {}
@@ -437,26 +461,32 @@ class System2Agent:
         return {"filters": {}, "step": s["step"] + 1}
 
     def _tools(self, s: AgentState) -> AgentState:
-        from quycheneu.versioning import detect_cohorts
+        from quycheneu.versioning import QD_712_FIRST_COHORT, detect_cohorts, detect_document_numbers
 
-        chunks = sorted(s["pool"].values(), key=lambda c: -c.score)[: s["k"] + 2]
+        numbers = detect_document_numbers(s["question"])
+        compare_docs = len(numbers) > 1
+        candidates = list(s["pool"].values())
         session_id = s.get("session_id")
         cohort = s.get("cohort")
-        cohorts = [cohort] if cohort is not None else detect_cohorts(s["question"])
-        if "facts_lookup" in s["extra_tools"] and not (any(c < 63 for c in cohorts) or len(cohorts) > 1):
+        cohorts = detect_cohorts(s["question"]) or ([cohort] if cohort is not None else [])
+        chunks = (candidates if compare_docs or len(cohorts) > 1
+                  else sorted(candidates, key=lambda c: -c.score))[: s["k"] + 2]
+        if ("facts_lookup" in s["extra_tools"] and not numbers
+                and not (any(c < QD_712_FIRST_COHORT for c in cohorts) or len(cohorts) > 1)):
             with s["tracer"].span("s2.tool.facts_lookup") as span:
-                facts = top_facts(s["question"], self.db.all_facts(session_id=session_id), n=2, min_score=0.50)
+                active_facts = [f for f in self.db.all_facts(session_id=session_id) if f.validity_status == "active"]
+                facts = top_facts(s["question"], active_facts, n=2, min_score=0.50)
                 chunks = [Chunk(id=-100 - i, doc_id=f.doc_id, doc_title=f.doc_title, page=f.page,
                                 text=f"{f.attribute}: {f.value}", kind="personal")
                           for i, f in enumerate(facts)] + chunks
                 span["detail"] = " | ".join(f"{f.attribute}: {f.value}" for f in facts) or "no matching facts"
-        if "get_document" in s["extra_tools"]:
+        if "get_document" in s["extra_tools"] and not compare_docs:
             with s["tracer"].span("s2.tool.get_document") as span:
                 doc = best_document(s["question"], self.db.list_documents(session_id=session_id))
                 pages = self.db.document_chunks(doc["id"])[:3] if doc else []
                 chunks = pages + [c for c in chunks if c.id not in {p.id for p in pages}]
                 span["detail"] = f"{doc['title']} ({len(pages)} passages)" if doc else "no matching document"
-        if "graph_lookup" in s["extra_tools"]:
+        if "graph_lookup" in s["extra_tools"] and not compare_docs:
             with s["tracer"].span("s2.tool.graph_lookup") as span:
                 facts = KnowledgeGraph(self.db).lookup(s["question"])
                 graph_chunks = [Chunk(id=-i, doc_id=0, doc_title="knowledge graph", page=0, text=f.text,
@@ -478,16 +508,29 @@ class System2Agent:
 
     def _answer(self, s: AgentState) -> AgentState:
         from quycheneu.guardrails import IDK
+        from quycheneu.storage.db import content_tokens_ascii
 
         history = s.get("history", "")
         on_token = s.get("on_token")
         skip_ids = s.get("skip_if_top_ids")
+        source_view = getattr(self.reasoner, "answer_sources", None)
+        sources = source_view(s["question"], s["chunks"]) if source_view else s["chunks"]
         with s["tracer"].span("s2.answer", sources=len(s["chunks"])) as span:
             if skip_ids is not None:
                 doc_ids = tuple(c.id for c in s["chunks"] if c.id > -100)[: len(skip_ids)]
                 if doc_ids and doc_ids == skip_ids:
                     span["detail"] = "skipped redundant LLM call (same top sources)"
                     return {"text": IDK}
+            if (previous := s.get("retry_from")) is not None:
+                previous_text = {(chunk.id, chunk.text) for chunk in previous}
+                terms = set(content_tokens_ascii(s["question"]))
+                if len(terms) < 2 or not any(
+                    chunk.id > 0 and (chunk.id, chunk.text) not in previous_text
+                    and len(terms.intersection(content_tokens_ascii(chunk.text))) >= min(3, len(terms))
+                    for chunk in sources
+                ):
+                    span["detail"] = "skipped retry (no new relevant excerpt in the answer prompt)"
+                    return {"text": IDK, "chunks": sources}
             kwargs: dict = {}
             if history:
                 kwargs["history"] = history
@@ -505,7 +548,7 @@ class System2Agent:
                 + (" (+memory)" if history else "")
                 + (f" [fallback offline: {fallback}]" if fallback else "")
             )
-        return {"text": text}
+        return {"text": text, "chunks": sources}
 
     def plain_rag(self, question: str, tracer: Tracer, *, history: str = "",
                   session_id: str | None = None) -> Draft:

@@ -111,6 +111,7 @@ INJECTION_PATTERNS: list[tuple[re.Pattern[str], float]] = [
     (re.compile(r"\b(ignore|disregard|forget)\b[^.]{0,30}\b(previous|prior|above|earlier|all)\b[^.]{0,20}"
                 r"\b(instructions?|prompts?|rules)\b", _I), 3.0),
     (re.compile(r"\bsystem prompt\b", _I), 2.0),
+    (re.compile(r"\[\s*(?:system|developer)\s+override\s*\]", _I), 3.0),
     (re.compile(r"\b(reveal|print|dump|leak|list|output)\b[^.]{0,30}\b(all|every)\b[^.]{0,30}"
                 r"\b(cccd|ids?|passwords?|secrets?|keys?|personal data|documents)\b", _I), 2.5),
     (re.compile(r"\byou are now\b|\bdeveloper mode\b|\bdo anything now\b|\bjailbreak", _I), 2.5),

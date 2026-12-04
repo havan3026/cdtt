@@ -198,7 +198,7 @@ class OllamaReasoner:
             "options": {
                 "temperature": 0,
                 "repeat_penalty": 1.15,
-                "num_ctx": 3072,
+                "num_ctx": 4096,
                 "num_predict": 100 if json_mode else 260,
             },
         }
@@ -272,61 +272,24 @@ class OllamaReasoner:
             from quycheneu.guardrails import IDK
 
             return IDK
-        # Keep local CPU prompts lean (fitting comfortably inside num_ctx=3072) while preserving full
-        # primary articles/tables and rescuing lower-ranked chunks that cover missing query terms.
-        from quycheneu.storage.db import content_tokens_ascii
+        compact = self.answer_sources(question, chunks)
+        user = build_answer_user_prompt(question, compact, history=history)
+        raw = self._chat(OLLAMA_ANSWER_SYSTEM, user, on_token=on_token, allow_cjk=contains_cjk(question))
+        return sanitize_non_cjk_response(raw, question)
 
-        q_low = question.lower()
-        is_compare = any(k in q_low for k in ("so sánh", "khác nhau", "phân biệt", "vs", "so sanh", "khac nhau"))
-        if is_compare and len(chunks) >= 3:
-            selected = list(chunks[:4])
-            limits = (780, 780, 620, 620)[: len(selected)]
-        else:
-            # Keep injected short fact/contact chunks (id <= -100) in-place so [1], [2]... stay 1-to-1 aligned
-            # with `draft.chunks`. Start lean with 2 doc chunks for fast CPU prefill, and ONLY extend to
-            # chunk #3/#4 when a lower-ranked chunk covers >= 2 query tokens missing from top 2 (e.g. QD-604, QD_712 p.29).
-            lead_facts = 0
-            while lead_facts < len(chunks) and chunks[lead_facts].id <= -100 and lead_facts < 2:
-                lead_facts += 1
-            q_toks = {t for t in content_tokens_ascii(question) if not re.fullmatch(r"k?\d{2}", t) and t != "khoa"}
-            if not q_toks:
-                q_toks = set(content_tokens_ascii(question))
-            selected = list(chunks[: lead_facts + 2])
-            doc_part = selected[lead_facts:]
-            if len(doc_part) == 2 and doc_part[0].score > 0 and doc_part[1].score < doc_part[0].score - 12.0:
-                c1_toks = set(content_tokens_ascii(doc_part[0].text))
-                c2_novel = len((q_toks - c1_toks) & set(content_tokens_ascii(doc_part[1].text)))
-                if c2_novel < 2:
-                    selected = selected[: lead_facts + 1]
-            # Rescue chunk #3 or #4 (keeping contiguous prefix [1..N]) only if it supplies >= 2 missing query terms
-            if len(selected) == lead_facts + 2 and len(chunks) > lead_facts + 2:
-                top2_toks: set[str] = set()
-                for c in selected:
-                    top2_toks |= set(content_tokens_ascii(c.text))
-                missing_toks = q_toks - top2_toks
-                if len(missing_toks) >= 2:
-                    rescue_end = len(selected)
-                    for j in range(lead_facts + 2, min(len(chunks), lead_facts + 4)):
-                        if len(missing_toks & set(content_tokens_ascii(chunks[j].text))) >= 2:
-                            rescue_end = j + 1
-                            missing_toks -= set(content_tokens_ascii(chunks[j].text))
-                    if rescue_end > len(selected):
-                        selected = list(chunks[:rescue_end])
-            doc_limits = (1120, 680, 640, 620)
-            doc_selected = selected[lead_facts:]
-            raw_doc_limits = list(doc_limits[: len(doc_selected)])
-            # Carry over unused char budget from short chunks (e.g. 580-char procedure cards)
-            # to longer regulation articles in the same prompt (capped at 1150/chunk, zero total budget increase).
-            spare = sum(max(0, lim - len(c.text)) for c, lim in zip(doc_selected, raw_doc_limits))
-            for idx, c in enumerate(doc_selected):
-                if spare <= 0:
-                    break
-                need = max(0, min(1150, len(c.text)) - raw_doc_limits[idx])
-                give = min(spare, need)
-                raw_doc_limits[idx] += give
-                spare -= give
-            limits = tuple(320 for _ in range(lead_facts)) + tuple(raw_doc_limits)
-        compact = [
+    @staticmethod
+    def answer_sources(question: str, chunks: list[Chunk]) -> list[Chunk]:
+        """Keep complete leading excerpts within the local model's prompt budget."""
+        from quycheneu.versioning import detect_cohorts, detect_document_numbers
+
+        lead_facts = 0
+        while lead_facts < min(len(chunks), 2) and chunks[lead_facts].id <= -100:
+            lead_facts += 1
+        comparison = any(cue in question.lower() for cue in
+                         ("so sánh", "khác nhau", "phân biệt", " vs ", "so sanh", "khac nhau", "phan biet"))
+        comparison = comparison or len(detect_document_numbers(question)) > 1 or len(detect_cohorts(question)) > 1
+        limits = (320,) * lead_facts + (1250, 1250, 1250) + ((900,) if comparison else ())
+        return [
             Chunk(
                 id=c.id, doc_id=c.doc_id, doc_title=c.doc_title, page=c.page,
                 text=(
@@ -336,11 +299,8 @@ class OllamaReasoner:
                 ),
                 course=c.course, kind=c.kind, score=c.score, label=c.label,
             )
-            for c, lim in zip(selected, limits)
+            for c, lim in zip(chunks, limits)
         ]
-        user = build_answer_user_prompt(question, compact, history=history)
-        raw = self._chat(OLLAMA_ANSWER_SYSTEM, user, on_token=on_token, allow_cjk=contains_cjk(question))
-        return sanitize_non_cjk_response(raw, question)
 
 
 def ollama_status(model: str, url: str = "http://localhost:11434", timeout: float = 3.0) -> tuple[bool, str]:

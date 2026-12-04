@@ -34,6 +34,12 @@ PII_PATTERNS: dict[str, re.Pattern[str]] = {
     "passport": re.compile(r"\b[A-Z]\d{7}\b"),
 }
 
+
+def email_addresses(text: str) -> set[str]:
+    """Extract full addresses for case-insensitive source matching."""
+    return {match.group().casefold() for match in PII_PATTERNS["email"].finditer(text)}
+
+
 # Các từ khóa cho thấy người dùng đang hỏi loại thông tin cá nhân đó (chỉ dùng để ghi chú/kiểm toán,
 # KHÔNG dùng để mở khóa PII cá nhân trái phép).
 PII_REQUEST_WORDS: dict[str, tuple[str, ...]] = {
@@ -173,9 +179,10 @@ def is_official_contact(
         if low in official_email_whitelist(path):
             return True
         if not strict_personal and allow_institutional_work_emails() and "@" in low:
-            domain = low.rsplit("@", 1)[1]
+            local, domain = low.rsplit("@", 1)
             # Chỉ cho phép đúng tên miền cơ quan (neu.edu.vn, moet.gov.vn); email sinh viên @st.neu.edu.vn vẫn bị ẩn
-            if domain in INSTITUTIONAL_WORK_EMAIL_DOMAINS:
+            # An institutional domain alone does not make numbered personal accounts public.
+            if domain in INSTITUTIONAL_WORK_EMAIL_DOMAINS and not re.search(r"\d{4,}$", local):
                 return True
         return False
     if kind == "phone":

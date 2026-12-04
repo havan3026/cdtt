@@ -337,9 +337,36 @@ class Database:
                     (vm.doc_number, vm.issued_date, vm.effective_date, vm.audience,
                      vm.cohort_from, vm.cohort_to, vm.validity_status, vm.relation_type, vm.related_doc, r["id"]),
                 )
+        self._correct_known_version_metadata()
         self.conn.commit()
 
     # ---- documents -------------------------------------------------------------------
+    def _correct_known_version_metadata(self) -> None:
+        """Replace legacy catalogue defaults on existing indexes, preserving admin overrides."""
+        from quycheneu.versioning import QD_712_FIRST_COHORT, load_version_overrides
+
+        overrides = load_version_overrides()
+        legacy = (
+            ("712/QĐ-ĐHKTQD", "cohort_from = 63 AND cohort_to = 99",
+             "cohort_from = ?", (QD_712_FIRST_COHORT,)),
+            ("1211/ĐHKTQD-QLĐT", "cohort_from = 63 AND cohort_to = 99 "
+             "AND relation_type = 'amends' AND related_doc = '712/QĐ-ĐHKTQD'",
+             "cohort_from = NULL, cohort_to = NULL, relation_type = '', related_doc = ''", ()),
+            ("320/QĐ-ĐHKTQD", "validity_status = 'amended' "
+             "AND relation_type = 'amended_by' AND related_doc = '1326/QĐ-ĐHKTQD'",
+             "validity_status = 'active', relation_type = '', related_doc = ''", ()),
+            ("317/QĐ-ĐHKTQD", "validity_status = 'active' AND COALESCE(relation_type, '') = '' "
+             "AND COALESCE(related_doc, '') = ''",
+             "validity_status = 'superseded', relation_type = 'replaced_by', related_doc = '712/QĐ-ĐHKTQD'", ()),
+        )
+        for number, old_values, new_values, params in legacy:
+            for row in self.conn.execute(
+                f"SELECT id, title FROM documents WHERE kind = 'library' AND doc_number = ? AND {old_values}",
+                (number,),
+            ).fetchall():
+                if row["title"] not in overrides:
+                    self.conn.execute(f"UPDATE documents SET {new_values} WHERE id = ?", (*params, row["id"]))
+
     def find_by_hash(self, sha256: str, *, session_id: str | None = None) -> int | None:
         row = self.conn.execute(
             "SELECT id FROM documents WHERE sha256 = ? AND active = 1 AND (session_id IS NULL OR session_id = ?)",
@@ -490,7 +517,7 @@ class Database:
         ends_semi = base_text.endswith(";")
 
         nxt = self.conn.execute(
-            "SELECT id, page, text FROM chunks WHERE doc_id = ? AND id > ? AND page <= ? ORDER BY id LIMIT 1",
+            "SELECT id, page, text, topic FROM chunks WHERE doc_id = ? AND id > ? AND page <= ? ORDER BY id LIMIT 1",
             (r["doc_id"], r["id"], r["page"] + 1),
         ).fetchone()
         if nxt is None:
@@ -506,7 +533,8 @@ class Database:
             and "hiệu lực" in nxt_text.lower()
             and len(base_text) + len(nxt_text) + 2 <= max_total_chars
         )
-        if not (ends_colon or ends_semi or is_orphan_effective_clause):
+        same_provision = nxt["page"] == r["page"] and nxt["topic"] == r["topic"]
+        if not (is_orphan_effective_clause or (same_provision and (ends_colon or ends_semi))):
             return r["text"], None
 
         # Strip duplicated overlap lead-in paragraph if chunker carried it into `nxt`
@@ -525,7 +553,8 @@ class Database:
         budget = max_total_chars - len(base_text) - 2
         if budget < 80:
             return r["text"], None
-        if len(tail_body) > budget:
+        entire_continuation = len(tail_body) <= budget
+        if not entire_continuation:
             # Trim cleanly on paragraph or sentence boundary
             kept_p: list[str] = []
             used = 0
@@ -541,7 +570,8 @@ class Database:
                 tail_body = tail_body[: cut + 1 if cut > 40 else budget].strip()
         if not tail_body:
             return r["text"], None
-        return f"{base_text}\n\n{tail_body}", int(nxt["id"])
+        # The remainder of a clipped continuation still needs its own hit and citation.
+        return f"{base_text}\n\n{tail_body}", int(nxt["id"]) if entire_continuation else None
 
     def has_personal_docs(self, session_id: str | None = None) -> bool:
         """Fast O(1) check whether any active personal document exists for `session_id`."""
@@ -594,11 +624,13 @@ class Database:
         return " ".join(picked) if picked else cleaned
 
     def search(self, query: str, k: int = 5, *, course: str | None = None, kind: str | None = None,
-               doc_title: str | None = None, semester: int | None = None,
+               doc_title: str | None = None, doc_number: str | None = None, semester: int | None = None,
                topic: str | None = None, session_id: str | None = None,
-               cohort: int | None = None) -> list[Chunk]:
+               cohort: int | None = None, cohort_scoped: bool = False) -> list[Chunk]:
         """Hybrid search (Accented FTS5 + Diacritic-Free FTS5 + Dense Multilingual Vectors via RRF)
         with metadata filters, session isolation, version/cohort prioritization, and continuation expansion.
+
+        With ``cohort_scoped``, only search regulations that explicitly cover the requested cohort.
         """
         from quycheneu.decision.text import normalize_student_query
         from quycheneu.versioning import detect_cohorts, detect_explicit_doc_or_year
@@ -615,7 +647,11 @@ class Database:
             return []
         cohorts = [cohort] if cohort is not None else detect_cohorts(query)
         target_cohort = cohorts[0] if len(cohorts) == 1 else None
-        explicit_doc, explicit_year = detect_explicit_doc_or_year(query)
+        detected_doc, explicit_year = detect_explicit_doc_or_year(query)
+        explicit_doc = doc_number or detected_doc
+
+        def matches_document(number: str, stored: str | None) -> bool:
+            return bool(stored and re.match(rf"\s*{re.escape(number)}(?:/|\s|$)", stored))
 
         # When filtering by a specific cohort, strip cohort tokens ('k60', 'k66') from FTS terms so they don't
         # dilute BM25 ranking inside the regulation text (which doesn't repeat 'K60'/'K66' in every article).
@@ -658,6 +694,10 @@ class Database:
              ('"điểm f"', '"không đạt"', '"học lại"', '"cải thiện điểm"')),
             (("đuổi học", "bị đuổi", "cảnh cáo học tập", "cảnh báo học vụ"),
              ('"buộc thôi học"', '"cảnh báo kết quả học tập"', '"cảnh báo học tập"')),
+            (("buộc thôi học", "đuổi học", "cảnh báo học tập"),
+             ('"bị buộc thôi học nếu"', '"xử lý kết quả học tập"', '"số lần cảnh báo học tập"')),
+            (("hsa", "apt", "tsa", "đánh giá năng lực", "đánh giá tư duy"),
+             ('"điều kiện nhận hồ sơ"', '"phương thức xét tuyển kết hợp"')),
             (("song bằng", "song ngành", "2 bằng", "hai bằng", "ngành 2", "ngành thứ 2", "ngành thứ hai",
               "2 ngành", "hai ngành", "học 2 ngành", "học hai ngành", "chương trình thứ 2",
               "văn bằng 2", "văn bằng thứ hai", "bằng thứ 2"),
@@ -898,12 +938,24 @@ class Database:
         if doc_title:
             filter_clauses += " AND lower(d.title) LIKE lower(?)"
             filter_params.append(f"%{doc_title}%")
+        if doc_number:
+            filter_clauses += " AND (trim(d.doc_number) = ? OR trim(d.doc_number) LIKE ?)"
+            filter_params.extend((doc_number, f"{doc_number}/%"))
         if semester is not None:
             filter_clauses += " AND d.semester = ?"
             filter_params.append(semester)
         if topic:
             filter_clauses += " AND lower(c.topic) LIKE lower(?)"
             filter_params.append(f"%{topic}%")
+        covered_cohort = (
+            "(d.cohort_from <= ? AND d.cohort_to >= ? "
+            "AND (d.validity_status IN ('active', 'cohort_bound') OR d.doc_number = '368/QĐ-ĐHKTQD'))"
+        )
+        if cohort_scoped:
+            if target_cohort is None:
+                return []
+            filter_clauses += " AND " + covered_cohort
+            filter_params.extend((target_cohort, target_cohort))
 
         select_cols = (
             "SELECT c.id, c.doc_id, c.page, c.text, c.topic, d.title, d.course, d.kind, "
@@ -921,15 +973,18 @@ class Database:
             )
             params = [fts_match, *filter_params]
             out: list[sqlite3.Row] = []
-            if target_cohort is not None:
+            if target_cohort is not None and not cohort_scoped:
                 cohort_sql = (
-                    base_sql
-                    + " AND ((d.cohort_from IS NOT NULL AND d.cohort_from <= ? AND d.cohort_to >= ?"
-                    + " AND d.validity_status IN ('active', 'cohort_bound'))"
-                    + " OR (d.cohort_from IS NULL AND d.validity_status IN ('active', 'amended')))"
-                    + " ORDER BY rank LIMIT ?"
+                    base_sql + " AND (" + covered_cohort
+                    + " OR (d.cohort_from IS NULL AND d.validity_status IN ('active', 'amended'))"
                 )
-                out = list(self.conn.execute(cohort_sql, [*params, target_cohort, target_cohort, max(k * 4, 20)]).fetchall())
+                scoped_params = [*params, target_cohort, target_cohort]
+                if explicit_doc:
+                    cohort_sql += " OR trim(d.doc_number) = ? OR trim(d.doc_number) LIKE ?"
+                    scoped_params.extend((explicit_doc, f"{explicit_doc}/%"))
+                out = list(self.conn.execute(
+                    cohort_sql + ") ORDER BY rank LIMIT ?", [*scoped_params, max(k * 4, 20)],
+                ).fetchall())
             if len(out) < k:
                 seen_ids = {r["id"] for r in out}
                 more = self.conn.execute(base_sql + " ORDER BY rank LIMIT ?", [*params, max(k * 6, 30)]).fetchall()
@@ -1011,7 +1066,7 @@ class Database:
             title_l = (r["title"] or "").lower()
 
             # 1. Explicit document number or year requested in query
-            if explicit_doc and (explicit_doc in doc_num or explicit_doc in title_l):
+            if explicit_doc and matches_document(explicit_doc, doc_num):
                 return 0
             if explicit_year and explicit_year in title_l:
                 return 0
@@ -1020,9 +1075,10 @@ class Database:
             if target_cohort is not None:
                 if c_from is not None and c_to is not None:
                     if c_from <= target_cohort <= c_to:
-                        # Prefer active over superseded within the same cohort range (e.g. K66 -> QĐ 712 over QĐ 368)
-                        return 0 if status in ("active", "cohort_bound") else 2
-                    return 4  # Mismatched cohort range (e.g. K54-60 doc when asking for K66, or K63+ doc when asking for K60)
+                        # Preserve the 2024 cohort-scoped rule as evidence for K63–K66;
+                        # its successor's general scope starts at K67 per CV 1211.
+                        return 0 if status in ("active", "cohort_bound") or doc_num.startswith("368/") else 1
+                    return 4  # Mismatched cohort range
                 # Cohort-agnostic active regulations & procedures (32 Quy trình học vụ, KH-474, QD_2081, AEP...)
                 # apply equally to all cohorts so they must share tier 0 instead of being buried behind general rules.
                 return 0 if status == "active" else (1 if status == "amended" else 2)
@@ -1045,7 +1101,7 @@ class Database:
             title_l = strip_accents((r["title"] or "").lower())
             aud_l = strip_accents((r["audience"] or "").lower())
 
-            if explicit_doc and (explicit_doc in doc_num or explicit_doc in title_l):
+            if explicit_doc and matches_document(explicit_doc, doc_num):
                 return 0
 
             # 1. AEP / Tiên tiến / Chất lượng cao / POHE
@@ -1066,8 +1122,12 @@ class Database:
                 if any(k in q_ascii_lower for k in ("van bang 2", "bang thu hai", "bang thu 2", "vb2")):
                     return 0
                 return 1
+            scope_l = f"{aud_l} {title_l.replace('_', ' ')} {strip_accents((r['topic'] or '').lower())}"
             if (
-                any(k in chunk_low for k in ("qt_dttx", "dao tao tu xa", "qt_dhtc", "dai hoc tai chuc"))
+                # A general regulation can mention distance study as an option after dismissal.
+                # Use the passage's declared scope or a procedure code, rather than a body mention.
+                (any(k in scope_l for k in ("dao tao tu xa", "dai hoc tai chuc", "qt dttx", "qt dhtc"))
+                 or any(k in chunk_low for k in ("qt_dttx", "qt_dhtc")))
                 and "qt_qldt" not in chunk_low
                 and "bo phan mot cua" not in chunk_low
             ):
@@ -1114,7 +1174,7 @@ class Database:
                     k in q_ascii_lower
                     for k in (
                         "tuyen sinh", "trung tuyen", "nhap hoc", "tan sinh vien", "thi sinh",
-                        "xet tuyen", "chi tieu", "nguyen vong", "dau vao", "715", "2457", "k67",
+                         "xet tuyen", "xet ket hop", "chi tieu", "nguyen vong", "dau vao", "715", "2457", "k67",
                     )
                 ):
                     return 0
@@ -1142,7 +1202,7 @@ class Database:
             bm_rank = bm25_by_id.get(cid, 0.0)
             bm_bonus = min(0.012, max(0.0, -bm_rank / 2000.0))
             # Soft preference (+4 pts) for regulations explicitly scoped to `target_cohort`
-            # over generic cohort-agnostic docs (keeps K60->1212 / K61-62->389 / K63+->712 ahead
+            # over generic cohort-agnostic docs (keeps K60->1212 / K61-62->389 / K67+->712 ahead
             # on core regulation queries without burying standalone procedure sheets).
             cohort_bonus = 0.0
             if (
@@ -1150,7 +1210,7 @@ class Database:
                 and r["cohort_from"] is not None
                 and r["cohort_to"] is not None
                 and r["cohort_from"] <= target_cohort <= r["cohort_to"]
-                and (r["validity_status"] or "active") in ("active", "cohort_bound")
+                and _version_tier(r) == 0
             ):
                 cohort_bonus = 0.004
             # Slightly demote the compiled 32-procedure summary table (`2. final 22.3.2023`) so it
@@ -1170,7 +1230,7 @@ class Database:
         }
         if amending_nums:
             for r in ranked[k:]:
-                if any(num in (r["doc_number"] or "") or num in r["title"] for num in amending_nums):
+                if any(matches_document(num, r["doc_number"]) for num in amending_nums):
                     if r["id"] not in picked_ids:
                         picked = [r] + picked[:-1]
                         picked_ids.add(r["id"])
@@ -1217,16 +1277,18 @@ class Database:
                 continue
             seen_final.add(target["id"])
             final_picked.append(target)
-
-        noted_docs: set[int] = set()
+        if len(final_picked) < k:
+            for candidate in ranked:
+                if candidate["id"] not in seen_final and candidate["id"] not in merged_into:
+                    final_picked.append(candidate)
+                    seen_final.add(candidate["id"])
+                    if len(final_picked) == k:
+                        break
 
         def _format_chunk_text(r: sqlite3.Row) -> str:
-            from quycheneu.versioning import extract_version_metadata
-
             body_text = expanded_texts.get(r["id"], r["text"])
             c_from, c_to = r["cohort_from"], r["cohort_to"]
             doc_num = r["doc_number"] or r["title"]
-            vm = extract_version_metadata(r["title"])
             if c_from is not None and c_to is not None:
                 if c_to < 90:
                     ks = ", ".join(f"K{c}" for c in range(c_from, c_to + 1))
@@ -1234,11 +1296,7 @@ class Database:
                 else:
                     ks = ", ".join(f"K{c}" for c in range(c_from, 69))
                     cohort_info = f"Áp dụng từ khóa K{c_from} trở đi ({ks})"
-                include_note = bool(vm.note and (target_cohort is not None or len(cohorts) > 1) and r["doc_id"] not in noted_docs)
-                if include_note:
-                    noted_docs.add(r["doc_id"])
-                note_line = f"\n{vm.note}" if include_note else ""
-                return f"[Văn bản: {doc_num} | {cohort_info}]{note_line}\n{body_text}"
+                return f"[Văn bản: {doc_num} | {cohort_info}]\n{body_text}"
             return body_text
 
         return [

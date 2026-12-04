@@ -115,7 +115,8 @@ def test_sse_chat_stream_progress_tokens_and_final_done():
 
             def answer(self, question: str, chunks, *, history: str = "", on_token=None) -> str:
                 self.calls += 1
-                deltas = ["Sinh viên ", "được xét tốt nghiệp ", "khi tích lũy đủ tín chỉ [1]."]
+                deltas = ["Sinh viên ", "được xét tốt nghiệp ", "khi tích lũy đủ tín chỉ [1].",
+                          " Email cá nhân: student1234@neu.edu.vn."]
                 for d in deltas:
                     if on_token:
                         on_token(d)
@@ -141,9 +142,10 @@ def test_sse_chat_stream_progress_tokens_and_final_done():
 
             ev_types = [e[0] for e in events]
             assert "status" in ev_types, f"Expected live status events, got {ev_types}"
-            assert "token" in ev_types, f"Expected live token events, got {ev_types}"
+            assert "token" in ev_types, f"Expected checked answer event, got {ev_types}"
             assert "done" in ev_types, f"Expected final done event, got {ev_types}"
             done_payload = [d for t, d in events if t == "done"][-1]
+            assert "student1234@neu.edu.vn" not in json.dumps(events)
             assert done_payload["trace_id"]
             assert isinstance(done_payload["citation_links"], list)
             if done_payload["citation_links"]:

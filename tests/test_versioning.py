@@ -18,7 +18,7 @@ def test_version_metadata_populated():
     qd712 = docs["QD_712_2025_Quy_che_dao_tao_DHKTQD_Phan_1_Trang_1_33"]
     assert qd712["doc_number"] == "712/QĐ-ĐHKTQD"
     assert qd712["effective_date"] == "2025-06-03"
-    assert qd712["cohort_from"] == 63
+    assert qd712["cohort_from"] == 67
     assert qd712["validity_status"] == "active"
     assert "368/QĐ-ĐHKTQD" in qd712["related_doc"]
 
@@ -35,11 +35,11 @@ def test_version_metadata_populated():
     distinct_pages = db.conn.execute("SELECT COUNT(DISTINCT page) FROM chunks").fetchone()[0]
     assert distinct_pages >= 20, f"Expected multi-page chunks, got only {distinct_pages} distinct page(s)"
 
-    # Verify amendment link: QĐ thi KTHP amended by QĐ 1326
+    # QĐ 1326 amends QĐ 830; the corpus must not link it as an amendment to QĐ 320.
     qd_thi = docs["Quy_dinh_to_chuc_thi_ket_thuc_hoc_phan_NEU"]
     assert qd_thi["doc_number"] == "320/QĐ-ĐHKTQD"
-    assert qd_thi["validity_status"] == "amended"
-    assert qd_thi["related_doc"] == "1326/QĐ-ĐHKTQD"
+    assert qd_thi["validity_status"] == "active"
+    assert not qd_thi["related_doc"]
 
     # Verify official_contacts.json loads 9 managed units
     from quycheneu.guardrails.pii import load_official_contacts
@@ -64,8 +64,30 @@ def test_version_metadata_populated():
     db.close()
 
 
-def test_k60_vs_k66_different_regulations():
-    """Verify K60 retrieves QĐ 1212 (K54-60) while K66 retrieves QĐ 712 (2025)."""
+def test_existing_catalogue_defaults_are_updated_without_overwriting_admin_override(tmp_path, monkeypatch):
+    from quycheneu import versioning
+
+    path = tmp_path / "policy.db"
+    db = Database(path)
+    legacy = versioning.VersionMetadata(doc_number="712/QĐ-ĐHKTQD", cohort_from=63, cohort_to=99)
+    title = "Admin catalogue entry"
+    for name, hash_value in ((title, "admin"), ("Bundled catalogue entry", "standard")):
+        db.add_document(title=name, path=name, sha256=hash_value, kind="library", doc_type="regulation",
+                        course=None, sensitive=False, vault_file=None,
+                        doc_number=legacy.doc_number, cohort_from=legacy.cohort_from, cohort_to=legacy.cohort_to)
+    db.close()
+
+    monkeypatch.setattr(versioning, "load_version_overrides", lambda: {title: legacy})
+    db = Database(path)
+    try:
+        by_title = {row["title"]: row["cohort_from"] for row in db.list_documents()}
+        assert by_title == {title: 63, "Bundled catalogue entry": 67}
+    finally:
+        db.close()
+
+
+def test_k60_vs_k67_different_regulations():
+    """Verify cohorts retrieve their respective educational regulations."""
     db = Database(DEMO_DIR / "quycheneu.db")
 
     # K60 query -> must prioritize 1212 (K54-60)
@@ -78,11 +100,13 @@ def test_k60_vs_k66_different_regulations():
     assert hits_k61
     assert any("389" in h.doc_title for h in hits_k61[:2])
 
-    # K66 query -> must prioritize QD_712 (2025 active) and exclude 1212/389/368
-    hits_k66 = db.search("Xếp loại tốt nghiệp điểm trung bình tích lũy", k=3, cohort=66)
-    assert hits_k66
-    assert any("QD_712" in h.doc_title for h in hits_k66[:2])
-    assert not any("1212" in h.doc_title or "389" in h.doc_title for h in hits_k66)
+    hits_k66 = db.search("Xếp loại tốt nghiệp điểm trung bình tích lũy", k=5, cohort=66)
+    assert any("368" in h.doc_title for h in hits_k66)
+    assert not any("QD_712" in h.doc_title for h in hits_k66[:2])
+
+    hits_k67 = db.search("Xếp loại tốt nghiệp điểm trung bình tích lũy", k=3, cohort=67)
+    assert any("QD_712" in h.doc_title for h in hits_k67[:2])
+    assert not any("1212" in h.doc_title or "389" in h.doc_title for h in hits_k67)
     db.close()
 
 
@@ -137,6 +161,6 @@ if __name__ == "__main__":
         db_data.close()
 
     test_version_metadata_populated()
-    test_k60_vs_k66_different_regulations()
+    test_k60_vs_k67_different_regulations()
     test_clarification_prompt_and_cohort_followup()
     print("All versioning & cohort disambiguation tests passed!")

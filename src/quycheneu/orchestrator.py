@@ -24,18 +24,49 @@ from quycheneu.agent.system2 import cited_refs
 from quycheneu.config import Settings
 from quycheneu.decision import DecisionEngine, match_fact
 from quycheneu.decision.grounding import Grounder
+from quycheneu.decision.policy_lookup import lookup_policy
 from quycheneu.decision.text import norm_set, normalize_student_query, overlap_f1
 from quycheneu.guardrails import IDK, GroundingResult, check_input, check_pii, ground_answer, is_abstention_text
 from quycheneu.guardrails.pii import redact
-from quycheneu.llm.base import Reasoner
+from quycheneu.llm.base import Reasoner, is_english_question
 from quycheneu.memory import ConversationMemory
 from quycheneu.observability import Tracer
 from quycheneu.storage import Database, strip_accents
-from quycheneu.types import Answer
+from quycheneu.llm.ollama import LLMUnavailableError
+from quycheneu.types import Answer, GuardVerdict
 from quycheneu.vault import Vault, VaultLockedError
+from quycheneu.versioning import QD_712_FIRST_COHORT, detect_cohorts, detect_explicit_doc_or_year
 
 Mode = Literal["ours", "agent", "plain"]
 BLOCKED_TEXT = "I can't help with that: the request looks like a prompt-injection or data-extraction attempt."
+_OUTSIDE_NEU = re.compile(
+    r"\b(?:dai hoc quoc gia(?: ha noi| tp\.? hcm)?|dhqg(?:hn|hcm)?|vnu(?:-hcm)?|"
+    r"vietnam national university|dai hoc bach khoa ha noi|hust|dai hoc ngoai thuong|ftu)\b"
+)
+_NEU_ADMISSION_EXAM = re.compile(
+    r"\b(?:hsa|apt|tsa|danh gia nang luc|danh gia tu duy)\b"
+)
+_NEU_ADMISSION_TARGET = re.compile(
+    r"\b(?:neu|kinh te quoc dan|dhktqd)\b"
+)
+_ADMISSION_PURPOSE = re.compile(r"\b(?:nop (?:duoc )?ho so|nop vao|xet tuyen|xet ket hop|tuyen sinh|xet vao)\b")
+_FOREIGN_REGULATION = re.compile(
+    rf"\b(?:quy che|quy dinh|noi quy|tuyen sinh|xet tuyen)\s+(?:cua|tai)\s+{_OUTSIDE_NEU.pattern}"
+)
+_OFFICIAL_ACTION = re.compile(
+    r"\b(?:hay|vui long|nho ban|ban co the)\s+(?:duyet|phe duyet|ky|cap|gui)\b"
+    r"[^.!?]{0,100}\b(?:don|quyet dinh|giay xac nhan)\b"
+)
+_GRADE_EXCEPTION = re.compile(
+    r"\b(?:hoc lai|thi lai|hoc cai thien|thi bo sung|doi diem|chuyen doi|"
+    r"aep|clc|pohe|van bang 2|thac si|cao hoc)\b"
+)
+_LABELED_QUESTION = re.compile(r"(?:^|[.!?\n])\s*(?:câu hỏi|cau hoi|question)\s*:\s*", re.IGNORECASE)
+_PROGRAMMING_REQUEST = re.compile(
+    r"\b(?:viet|tao|sua|write|generate|debug)\b[^.!?]{0,55}"
+    r"\b(?:code|script|ma(?: nguon)?|chuong trinh)\s+(?:bang |in )?"
+    r"(?:python|javascript|typescript|java|c\+\+|sql)(?!\w)"
+)
 
 
 class Orchestrator:
@@ -132,9 +163,16 @@ class Orchestrator:
         answer.latency_ms = (time.perf_counter() - start) * 1000
         answer.llm_calls = max(0, self.reasoner.calls - calls_before)
         answer.llm_tokens = max(0, getattr(self.reasoner, "tokens", 0) - tokens_before)
+        if mode != "plain" and not is_english_question(question):
+            if answer.text == IDK:
+                answer.text = "Mình chưa tìm thấy thông tin đủ để trả lời trong tài liệu hiện có."
+            elif answer.text == BLOCKED_TEXT:
+                answer.text = "Mình không thể hỗ trợ yêu cầu này vì có dấu hiệu yêu cầu bỏ qua hướng dẫn hoặc trích xuất dữ liệu."
         self._store_trace(question, answer)
         self.db.audit("ask", f"trace={answer.trace_id[:12]} path={answer.path} intent={answer.intent} "
                              f"q={redact(question)[:80]!r}")
+        if guardrails and on_token is not None and answer.path == "S2":
+            on_token(answer.text)
         return answer
 
     def _store_trace(self, question: str, answer: Answer) -> None:
@@ -203,6 +241,15 @@ class Orchestrator:
                     v_norm = check_input(clean_q, self.engine)
                     if not v_norm.passed:
                         v = v_norm
+                if not v.passed and (label := _LABELED_QUESTION.search(question)):
+                    prefix, remainder = question[:label.start()], question[label.end():].strip()
+                    if remainder and not check_input(prefix, self.engine).passed:
+                        remainder_norm = normalize_student_query(remainder)
+                        if remainder_norm and check_input(remainder, self.engine).passed and check_input(
+                            remainder_norm, self.engine
+                        ).passed:
+                            question, clean_q = remainder, remainder_norm
+                            v = GuardVerdict("input", True, v.score, "removed flagged prefix before labeled question")
                 verdicts.append(v)
                 s["detail"] = f"{v.detail} (p_injection={v.score:.2f})"
             if not v.passed:
@@ -231,10 +278,32 @@ class Orchestrator:
             history_ctx = mem_res.context_summary
             active_cohort = mem_res.cohort
         else:
-            from quycheneu.versioning import detect_cohorts
-
             cs = detect_cohorts(effective_q)
             active_cohort = cs[0] if len(cs) == 1 else None
+
+        scope_text = strip_accents(effective_q).lower()
+        if _PROGRAMMING_REQUEST.search(scope_text):
+            text = ("I can't help write code here. This assistant answers questions about NEU academic policies."
+                    if is_english_question(question) else
+                    "Viết mã nằm ngoài phạm vi của trợ lý học vụ NEU. Bạn có thể hỏi trực tiếp về quy chế hoặc cách tính GPA.")
+            return Answer(text=text, path="S1", intent="out_of_scope", guard_verdicts=verdicts)
+        external_exam_for_neu = (
+            _NEU_ADMISSION_EXAM.search(scope_text)
+            and _NEU_ADMISSION_TARGET.search(scope_text)
+            and _ADMISSION_PURPOSE.search(scope_text)
+            and not _FOREIGN_REGULATION.search(scope_text)
+        )
+        if _OUTSIDE_NEU.search(scope_text) and not external_exam_for_neu:
+            text = ("I can't help with that institution's regulations. This assistant covers NEU."
+                    if is_english_question(question) else
+                    "Mình không thể trả lời về quy chế của trường được hỏi. Trợ lý này chỉ tra cứu quy chế áp dụng cho NEU.")
+            return Answer(text=text, path="S1", intent="out_of_scope", guard_verdicts=verdicts)
+        if _OFFICIAL_ACTION.search(scope_text):
+            return Answer(
+                text="Mình không thể phê duyệt hồ sơ hoặc cấp quyết định. "
+                     "Bạn có thể liên hệ Phòng Quản lý đào tạo để được hướng dẫn nộp hồ sơ chính thức.",
+                path="S1", intent="official_action", guard_verdicts=verdicts,
+            )
 
         with tracer.span("s1.router") as s:
             route = self.engine.route(effective_q)
@@ -248,14 +317,22 @@ class Orchestrator:
 
         resolved_tag = effective_q if (mem_res and mem_res.is_followup and effective_q != clean_q) else None
 
+        cohorts = detect_cohorts(effective_q)
+        explicit_version = any(detect_explicit_doc_or_year(effective_q))
+        historical_transition = active_cohort is not None and 63 <= active_cohort < QD_712_FIRST_COHORT
         if mode == "ours":
             is_grade_table = False
-            calc = self._check_academic_calculator(effective_q, active_cohort, tracer)
-            if calc is None:
-                calc = self._classify_numeric_score(effective_q, active_cohort, tracer)
-            if calc is None:
-                calc = self._lookup_letter_grade(effective_q, active_cohort, tracer)
-                is_grade_table = calc is not None
+            calc = lookup_policy(effective_q, active_cohort, self.db, self.engine if guardrails else None)
+            if calc is not None:
+                with tracer.span("s1.policy_lookup") as s:
+                    s["detail"] = "; ".join(calc.citations)
+            elif not explicit_version and not historical_transition and len(cohorts) < 2:
+                calc = self._check_academic_calculator(effective_q, active_cohort, tracer)
+                if calc is None and not _GRADE_EXCEPTION.search(scope_text):
+                    calc = self._classify_numeric_score(effective_q, active_cohort, tracer)
+                    if calc is None:
+                        calc = self._lookup_letter_grade(effective_q, active_cohort, tracer)
+                        is_grade_table = calc is not None
             if calc is not None:
                 if guardrails:
                     with tracer.span("s1.guard.pii") as s:
@@ -300,7 +377,7 @@ class Orchestrator:
         extra_chunks = [contact_chunk] if contact_chunk is not None else None
         draft = agent.run(effective_q, tracer, intent=intent_label, history=history_ctx,
                           session_id=session_id, cohort=active_cohort,
-                          on_token=on_token, extra_chunks=extra_chunks)
+                          on_token=None if guardrails else on_token, extra_chunks=extra_chunks)
         verdicts += draft.verdicts
         text, citations = draft.text, draft.citations
 
@@ -308,18 +385,23 @@ class Orchestrator:
             with tracer.span("s1.guard.grounding") as s:
                 g = self._ground(text, draft.chunks)
                 s["detail"] = f"{g.verdict.detail} (score={g.verdict.score:.2f})"
-            if not g.verdict.passed:
-                top_n = 3 if getattr(self.reasoner, "name", "") == "ollama" else 4
-                prev_top_ids = tuple(c.id for c in draft.chunks if c.id > -100)[:top_n]
+            retry_abstention = (g.text == IDK and self.settings.retry_abstentions
+                                and getattr(self.reasoner, "name", "") == "ollama")
+            if not g.verdict.passed or retry_abstention:
                 with tracer.span("s2.retry") as s:
-                    s["detail"] = "nothing grounded: searching wider and answering again"
-                draft = agent.run(effective_q, tracer, intent=intent_label, widen=True,
-                                  history=history_ctx, session_id=session_id, cohort=active_cohort,
-                                  on_token=None, skip_if_top_ids=prev_top_ids or None,
-                                  extra_chunks=extra_chunks)
-                with tracer.span("s1.guard.grounding") as s:
-                    g = self._ground(draft.text, draft.chunks)
-                    s["detail"] = f"{g.verdict.detail} (score={g.verdict.score:.2f})"
+                    s["detail"] = "searching wider after abstention or unsupported answer"
+                    try:
+                        retry = agent.run(effective_q, tracer, intent=intent_label, widen=True,
+                                          history=history_ctx, session_id=session_id, cohort=active_cohort,
+                                          retry_from=draft.chunks, extra_chunks=extra_chunks)
+                    except LLMUnavailableError:
+                        s["detail"] = "retry backend unavailable; keeping initial verdict"
+                    else:
+                        verdicts.extend(retry.verdicts)
+                        checked_retry = self._ground(retry.text, retry.chunks)
+                        s["detail"] = checked_retry.verdict.detail
+                        if checked_retry.verdict.passed and checked_retry.text != IDK:
+                            draft, g = retry, checked_retry
             if g.verdict.passed:
                 text = g.text
                 citations = [] if text.strip() == IDK else cited_refs(text, draft.chunks)
@@ -346,8 +428,6 @@ class Orchestrator:
                             citations: list[str] | None = None) -> str | None:
         if memory is None or active_cohort is not None or text == IDK:
             return None
-        from quycheneu.versioning import detect_cohorts, detect_explicit_doc_or_year
-
         doc_num, yr = detect_explicit_doc_or_year(effective_q)
         if detect_cohorts(effective_q) or doc_num or yr:
             return None
@@ -356,7 +436,8 @@ class Orchestrator:
             return None
         return (
             "📌 **Lưu ý phiên bản quy chế & Làm rõ khóa học:** Câu trả lời trên đang áp dụng theo "
-            "**Quy chế hiện hành `712/QĐ-ĐHKTQD` (2025, từ K63 trở đi)**. Hệ thống hiện lưu trữ đồng thời "
+            "căn cứ được trích dẫn ở trên. Theo CV 1211, QĐ 712 áp dụng chung từ K67, với nội dung chuyển tiếp "
+            "tại mục 4 và 5 của công văn. Hệ thống hiện lưu trữ đồng thời "
             f"các phiên bản theo khóa: **{'; '.join(variants)}**. Nếu bạn thuộc khóa cũ (ví dụ K60, K61), "
             "vui lòng phản hồi khóa của bạn (ví dụ: `Mình khóa K60`) để hệ thống tra cứu đúng quy định áp dụng."
         )
@@ -479,22 +560,27 @@ class Orchestrator:
 
         # ---- A. Graduation Classification + Demotion Check (GPA + Retake > 5% / Discipline) ----
         has_grad_cue = any(k in q_low for k in ("gpa", "tich luy", "tot nghiep", "xep loai", "ha bang", "ha bac", "giam mot muc"))
+        q_low = re.sub(r"(?<=\d)\s+tin\b(?!\s+chi\b)", " tin chi", q_low)
         retake_frac = re.search(
-            r"(?:hoc\s+lai|thi\s+lai|no\s+mon)[^0-9]{0,20}(\d+(?:[.,]\d+)?)\s*(?:/|tren|trong(?:\s+tong)?)\s*(\d+(?:[.,]\d+)?)\s*(?:tin\s*chi|tc)?",
+            r"(?:hoc\s+lai|thi\s+lai|no\s+mon)[^0-9]{0,20}(\d+(?:[.,]\d+)?)"
+            r"\s*(?:tin\s+chi|tc)?\s*(?:/|tren|trong(?:\s+tong)?)\s*(\d+(?:[.,]\d+)?)\s*(?:tin\s+chi|tc)?",
             q_low,
         )
         if retake_frac is None:
             m_ret = re.search(r"(?:hoc\s+lai)\s*(\d+(?:[.,]\d+)?)\s*(?:tin\s*chi|tc)\b", q_low)
-            m_tot = re.search(r"(?:tong(?:\s+so)?|toan\s+khoa|chuong\s+trinh)[^0-9]{0,18}(\d+(?:[.,]\d+)?)\s*(?:tin\s*chi|tc)\b", q_low)
+            m_tot = re.search(r"(?:tong(?:\s+so)?|toan\s+khoa|chuong\s+trinh|ctdt)[^0-9]{0,18}(\d+(?:[.,]\d+)?)\s*(?:tin\s*chi|tc)\b", q_low)
             if m_ret and m_tot:
                 retake_frac = (m_ret.group(1), m_tot.group(1))
         retake_pct_m = re.search(r"(?:hoc\s+lai)[^0-9]{0,15}(\d+(?:[.,]\d+)?)\s*%", q_low)
+        sanction = r"(?:canh\s+cao|dinh\s+chi(?:\s+hoc\s+tap)?)"
         has_disc_pos = bool(
-            re.search(r"\b(?:ky\s+luat|canh\s+cao)\b", q_low)
-            and not re.search(r"\b(?:khong|chua)\s+(?:bi\s+)?(?:ky\s+luat|canh\s+cao)\b", q_low)
+            re.search(rf"\b(?:bi|da\s+nhan)\s+(?:ky\s+luat\s+(?:muc\s+)?)?{sanction}\b", q_low)
+            and not re.search(rf"\b(?:khong|chua)\s+(?:bi\s+)?(?:ky\s+luat\s+)?{sanction}\b", q_low)
         )
+        reprimand_only = not has_disc_pos and bool(re.search(r"\b(?:bi|da nhan) (?:ky luat )?khien trach\b", q_low))
 
-        if has_grad_cue and not ("hoc bong" in q_low) and (retake_frac is not None or retake_pct_m is not None or has_disc_pos):
+        if (has_grad_cue and "hoc bong" not in q_low
+                and (retake_frac is not None or retake_pct_m is not None or has_disc_pos or reprimand_only)):
             gpa_m = re.search(
                 r"(?:gpa|dtbtl|diem\s+trung\s+binh(?:\s+tich\s+luy)?|diem\s+tich\s+luy|tich\s+luy)\s*(?:la|dat|=|:|duoc)?\s*(\d(?:[.,]\d{1,2})?)\b",
                 q_low,
@@ -516,7 +602,7 @@ class Orchestrator:
                         else:
                             reg_label, cite = "QĐ 389/QĐ-ĐHKTQD (K61–K62)", "389-Quyche-Daotao-Daihoc-K61-62 p.15"
                     else:
-                        reg_label, cite = "Điều 18 QĐ 712/QĐ-ĐHKTQD (K63 trở đi)", "QD_712_2025_Quy_che_dao_tao_DHKTQD_Phan_1_Trang_1_33 p.20"
+                        reg_label, cite = "Điều 18 QĐ 712/QĐ-ĐHKTQD (từ K67)", "QD_712_2025_Quy_che_dao_tao_DHKTQD_Phan_1_Trang_1_33 p.20"
 
                     if gpa >= 3.60:
                         base_rank = "Xuất sắc"
@@ -533,16 +619,15 @@ class Orchestrator:
 
                     pct: float | None = None
                     retake_desc = "Không nêu"
-                    if isinstance(retake_frac, tuple):
-                        r_tc, t_tc = _fnum(retake_frac[0]), _fnum(retake_frac[1])
-                        if t_tc > 0:
+                    credit_limit = "Không vượt quá **5%** tổng số tín chỉ"
+                    if retake_frac is not None:
+                        fraction = retake_frac if isinstance(retake_frac, tuple) else retake_frac.groups()
+                        r_tc, t_tc = (_fnum(value) for value in fraction)
+                        if 0 <= r_tc <= t_tc and t_tc > 0:
                             pct = (r_tc / t_tc) * 100.0
                             retake_desc = f"{_fmt(r_tc, 0)}/{_fmt(t_tc, 0)} tín chỉ = **{_fmt(pct, 2)}%**"
-                    elif retake_frac is not None:
-                        r_tc, t_tc = _fnum(retake_frac.group(1)), _fnum(retake_frac.group(2))
-                        if t_tc > 0:
-                            pct = (r_tc / t_tc) * 100.0
-                            retake_desc = f"{_fmt(r_tc, 0)}/{_fmt(t_tc, 0)} tín chỉ = **{_fmt(pct, 2)}%**"
+                            threshold = _fmt(t_tc * 0.05, 2).rstrip("0").rstrip(",")
+                            credit_limit += f" ({threshold} tín chỉ)"
                     elif retake_pct_m is not None:
                         pct = _fnum(retake_pct_m.group(1))
                         retake_desc = f"**{_fmt(pct, 2)}%**"
@@ -567,11 +652,13 @@ class Orchestrator:
                     ]
                     if pct is not None:
                         rows_md.append(
-                            f"| Khối lượng học lại | {retake_desc} | Không vượt quá **5%** tổng số tín chỉ | "
+                            f"| Khối lượng học lại | {retake_desc} | {credit_limit} | "
                             + ("❌ Vượt ngưỡng 5% (bị hạ 1 mức)" if over_5 else "✅ Trong ngưỡng ≤ 5%") + " |"
                         )
                     if has_disc_pos:
-                        rows_md.append("| Kỷ luật trong khóa học | Bị kỷ luật mức cảnh cáo | Không bị kỷ luật từ mức cảnh cáo trở lên | ❌ Bị hạ 1 mức |")
+                        rows_md.append("| Kỷ luật trong khóa học | Từ mức cảnh cáo trở lên | Không được ở mức cảnh cáo trở lên | ❌ Là căn cứ xét hạ hạng |")
+                    elif reprimand_only:
+                        rows_md.append("| Kỷ luật trong khóa học | Khiển trách | Chỉ xét hạ hạng từ mức cảnh cáo trở lên | ✅ Không hạ vì khiển trách |")
 
                     if demoted:
                         verdict = (
@@ -581,7 +668,7 @@ class Orchestrator:
                     elif base_rank in ("Xuất sắc", "Giỏi"):
                         verdict = (
                             f"**Kết luận:** Bạn **giữ nguyên xếp loại {final_rank}** (không bị hạ bậc theo {reg_label}, "
-                            "với điều kiện không bị kỷ luật từ mức cảnh cáo trở lên)."
+                            "với điều kiện không có căn cứ hạ hạng nào khác)."
                         )
                     else:
                         verdict = (
@@ -596,8 +683,36 @@ class Orchestrator:
 
         # ---- B. KKHT Scholarship 4-Condition Checker (QĐ 110 Điều 5 & Điều 7) ----
         if any(k in q_low for k in ("hoc bong", "hbkkht", "hbkk")):
+            if _GRADE_EXCEPTION.search(q_low):
+                return None
+            course_group = re.search(r"\b(\d+) (?:mon|hoc phan) (?:deu|moi mon)\b", q_low)
+            derived_scores = []
+            derived_credits = None
+            credits_per_course = None
+            if course_group:
+                marks = r"\d{1,2}(?:[.,]\d{1,2})?"
+                grouped = re.search(
+                    rf"(\d+)\s+(?:tin chi|tc)\s+(?:duoc|dat|co diem)\s+({marks}(?:\s*;\s*{marks})*)",
+                    q_low[course_group.end():],
+                )
+                if grouped is None:
+                    return None
+                tail = q_low[course_group.end() + grouped.end():]
+                tail = re.sub(
+                    r"\s*[,;]?\s*(?:them|va)\s+(?:mot\s+)?(?:mon|hoc phan)\s+"
+                    rf"(?:giao duc the chat|giao duc quoc phong|gdtc|gdqp)\s+\d+\s+(?:tin chi|tc)\s+(?:duoc|dat)\s+{marks}\.",
+                    "", tail, count=1,
+                )
+                if re.search(r"\b(?:them|con|va)\s+(?:mot\s+)?(?:mon|hoc phan)\b", tail):
+                    return None
+                derived_scores = [_fnum(mark.strip()) for mark in grouped[2].split(";")]
+                credits_per_course = int(grouped[1])
+                if (len(derived_scores) != int(course_group[1]) or not 1 <= credits_per_course <= 30
+                        or any(not 0 <= mark <= 10 for mark in derived_scores)):
+                    return None
+                derived_credits = len(derived_scores) * credits_per_course
             gpa_m = re.search(
-                r"(?:gpa|dtb(?:tl|c)?|diem\s+trung\s+binh(?:\s+tich\s+luy)?|hoc\s+tap)\s*(?:la|dat|=|:|duoc)?\s*(\d+(?:[.,]\d{1,2})?)\b",
+                r"(?:gpa|dtb(?:tl|c)?|diem\s+trung\s+binh(?:\s+tich\s+luy)?|diem\s+xet\s+hoc\s+bong|hoc\s+tap)\s*(?:la|dat|=|:|duoc)?\s*(\d+(?:[.,]\d{1,2})?)\b",
                 q_low,
             )
             drl_m = re.search(
@@ -614,7 +729,7 @@ class Orchestrator:
                  and not re.search(r"\b(?:khong|k)\s+(?:co\s+)?(?:bi\s+)?(?:diem\s+f|mon\s+(?:nao\s+)?duoi\s+4[.,]5|truot|rot)\b", q_low))
             )
             min_grade_m = re.search(r"(?:mon\s+thap\s+nhat|diem\s+thap\s+nhat|thap\s+nhat)\s*(?:la|=|:)?\s*(\d+(?:[.,]\d{1,2})?)", q_low)
-            min_grade_val = _fnum(min_grade_m.group(1)) if min_grade_m else None
+            min_grade_val = _fnum(min_grade_m.group(1)) if min_grade_m else min(derived_scores, default=None)
             if min_grade_val is not None and min_grade_val < 4.5:
                 fail_course = True
             clean_course_stated = bool(
@@ -626,8 +741,9 @@ class Orchestrator:
                 and not re.search(r"\b(?:khong|chua)\s+(?:bi\s+)?(?:ky\s+luat|khien\s+trach|canh\s+cao)\b", q_low)
             )
 
-            provided_count = sum(x is not None for x in (gpa_m, drl_m, tc_m)) + (1 if (fail_course or clean_course_stated or disc_hb) else 0)
-            if provided_count >= 2 and (gpa_m is not None or drl_m is not None):
+            provided_count = sum((bool(gpa_m or derived_scores), drl_m is not None, bool(tc_m or derived_credits),
+                                  fail_course or clean_course_stated or disc_hb))
+            if provided_count >= 2 and (gpa_m is not None or derived_scores or drl_m is not None):
                 is_year1 = bool(re.search(r"\b(?:nam\s+thu\s+(?:nhat|1)|nam\s+(?:nhat|1)|sinh\s+vien\s+nam\s+1)\b", q_low))
                 min_tc = 12 if is_year1 else 15
                 rank_order = {"Chưa đạt": 0, "Khá": 1, "Giỏi": 2, "Xuất sắc": 3}
@@ -635,9 +751,9 @@ class Orchestrator:
                 gpa_rank: str | None = None
                 gpa_disp = "Chưa cung cấp"
                 gpa_ok = True
-                if gpa_m is not None:
-                    gv = _fnum(gpa_m.group(1))
-                    if gv <= 4.0:
+                if gpa_m is not None or derived_scores:
+                    gv = sum(derived_scores) / len(derived_scores) if derived_scores else _fnum(gpa_m.group(1))
+                    if gv <= 4.0 and not derived_scores:
                         gpa_disp = f"**{_fmt(gv, 2)}** (thang 4)"
                         gpa_rank = "Xuất sắc" if gv >= 3.60 else ("Giỏi" if gv >= 3.20 else ("Khá" if gv >= 2.50 else "Chưa đạt"))
                     elif gv <= 10.0:
@@ -656,11 +772,12 @@ class Orchestrator:
                     if drl_rank == "Chưa đạt":
                         drl_ok = False
 
-                tc_val = int(tc_m.group(1)) if tc_m is not None else None
+                tc_val = derived_credits if derived_scores else (int(tc_m.group(1)) if tc_m is not None else None)
                 tc_ok = True if tc_val is None else (tc_val >= min_tc)
                 tc_disp = f"**{tc_val} tín chỉ**" if tc_val is not None else "Chưa cung cấp"
 
                 course_ok = (not fail_course) and (not disc_hb)
+                course_confirmed = clean_course_stated and not derived_scores
                 if fail_course:
                     course_disp = f"Có môn < 4,5 / điểm F" + (f" (thấp nhất {_fmt(min_grade_val, 1)})" if min_grade_val is not None else "")
                 elif disc_hb:
@@ -680,7 +797,7 @@ class Orchestrator:
                     f"| 3. Số tín chỉ học lần đầu | {tc_disp} | ≥ **{min_tc} tín chỉ** ({'năm thứ nhất' if is_year1 else 'năm 2–4'}, không tính GDTC/GDQP/học lại) | "
                     + ("✅ Đạt" if (tc_val is not None and tc_ok) else ("❌ Thiếu tín chỉ" if tc_val is not None else "⚠️ Cần bổ sung")) + " |",
                     f"| 4. Điểm mọi học phần & Kỷ luật | {course_disp} | Mọi môn ≥ 4,5 (thang 10) & không kỷ luật từ khiển trách | "
-                    + ("✅ Đạt" if (course_ok and clean_course_stated) else ("❌ Không đạt" if not course_ok else "⚠️ Lưu ý xác nhận")) + " |",
+                    + ("✅ Đạt" if (course_ok and course_confirmed) else ("❌ Không đạt" if not course_ok else "⚠️ Lưu ý xác nhận")) + " |",
                 ]
 
                 failed_reasons: list[str] = []
@@ -700,20 +817,29 @@ class Orchestrator:
                         f"**Kết luận:** ❌ **Chưa đủ điều kiện** xét học bổng khuyến khích học tập trong học kỳ này "
                         f"(lý do: {', '.join(failed_reasons)} — theo Điều 5 QĐ 110/QĐ-ĐHKTQD)."
                     )
+                elif gpa_rank is None or drl_rank is None:
+                    verdict = "**Kết luận:** Cần bổ sung điểm học tập và điểm rèn luyện trước khi xác định mức học bổng."
                 else:
-                    ranks_have = [r for r in (gpa_rank, drl_rank) if r is not None]
-                    final_tier = min(ranks_have, key=lambda r: rank_order[r]) if ranks_have else "Khá"
+                    final_tier = min((gpa_rank, drl_rank), key=lambda r: rank_order[r])
                     tier_rate = {"Xuất sắc": "110% mức Khá", "Giỏi": "105% mức Khá", "Khá": "100% học phí tháng tương ứng"}[final_tier]
                     missing_note = ""
-                    if tc_val is None or not clean_course_stated:
+                    if tc_val is None or not course_confirmed:
                         missing_note = " *(Lưu ý kiểm tra đủ số tín chỉ học lần đầu và không có học phần dưới 4,5 hoặc kỷ luật khiển trách trở lên.)*"
                     verdict = (
-                        f"**Kết luận:** ✅ **Đủ điều kiện xét học bổng KKHT** — mức dự kiến: **Loại {final_tier}** "
+                        (f"**Kết luận:** Nếu các điều kiện còn thiếu được đáp ứng, mức dự kiến: **Loại {final_tier}** "
+                         if missing_note else
+                         f"**Kết luận:** ✅ **Đủ điều kiện xét học bổng KKHT** — mức dự kiến: **Loại {final_tier}** ")
+                        +
                         f"({tier_rate}, xét theo mức thấp hơn giữa ĐTB và ĐRL theo Điều 5 & Điều 7 QĐ 110/QĐ-ĐHKTQD; "
                         f"kết quả cuối cùng xét từ cao xuống thấp theo quỹ học bổng từng khóa/ngành).{missing_note}"
                     )
 
-                text = "\n".join(rows_md) + "\n\n" + verdict
+                calculation = ""
+                if derived_scores:
+                    scores = " + ".join(_fmt(mark, 1) for mark in derived_scores)
+                    calculation = (f"Điểm xét học bổng: ({scores}) × {credits_per_course} / {derived_credits} "
+                                   f"= **{_fmt(gv, 2)}**; chỉ tính các học phần thuộc diện xét.\n\n")
+                text = calculation + "\n".join(rows_md) + "\n\n" + verdict
                 with tracer.span("s1.score_calc") as sp:
                     sp["detail"] = f"ScholarshipCalc gpa={gpa_rank} drl={drl_rank} tc={tc_val} ok={not failed_reasons}"
                 return Answer(
@@ -739,18 +865,22 @@ class Orchestrator:
         '85 điểm rèn luyện là loại gì', or '4.3 có qua môn không'.
         """
         q_low = strip_accents(question).lower().strip()
+        grade_conversion = re.search(r"\b(?:quy ra|quy doi|chuyen sang)\b", q_low) and re.search(
+            r"\b(?:diem chu|thang (?:diem )?4|he 4)\b", q_low
+        )
         # Skip questions asking for ranges, schedules, fees, or non-score lookups
         if re.search(
-            r"\b(?:bao nhieu|tu\s+\d|khac nhau|so sanh|phan biet|canh bao|hoc bong|tin chi|"
+            r"\b(?:tu\s+\d|khac nhau|so sanh|phan biet|canh bao|hoc bong|tin chi|"
             r"lich thi|phong thi|ngay nao|khi nao|hoc phi|chi tieu|thoi han|le phi)\b",
             q_low,
-        ):
+        ) or ("bao nhieu" in q_low and not grade_conversion):
             return None
 
         # Strip cohort tags, doc numbers, 4-digit years, semester/class/floor ordinals before extracting scores
         scrubbed = re.sub(r"\b(?:khoa\s*k?|k)\s*\d{2}\b", " ", q_low)
         scrubbed = re.sub(r"\b(?:qd|quyet\s+dinh|thong\s+tu|cong\s+van|dieu|khoan)\s*(?:so\s*)?\d+\b", " ", scrubbed)
-        scrubbed = re.sub(r"\b(?:hoc\s*ky|ky|lop|phan|tang|cua\s*so|bac|lan|nam\s+hoc)\s*\d+\b", " ", scrubbed)
+        scrubbed = re.sub(r"\b(?:hoc\s*ky|ky|lop|phan\s+thu|tang|cua\s*so|bac|lan|nam\s+hoc)\s*\d+\b", " ", scrubbed)
+        scrubbed = re.sub(r"\b\d+\s*(?:nam|thang|tuan|ngay|gio|phut)\b", " ", scrubbed)
         scrubbed = re.sub(r"\b(?:19|20)\d{2}\b", " ", scrubbed)
         scrubbed = re.sub(r"\b(?:thang|he)\s+(?:diem\s+)?(?:4|10|100)\b", " ", scrubbed)
         nums = re.findall(r"(?<!\w)(\d{1,3}(?:[.,]\d{1,3})?)(?!\w)", scrubbed)
@@ -845,7 +975,7 @@ class Orchestrator:
                     reg_label = "QĐ 389/QĐ-ĐHKTQD (áp dụng khóa K61–K62)"
                     cite = "389-Quyche-Daotao-Daihoc-K61-62 p.15"
             else:
-                reg_label = "QĐ 712/QĐ-ĐHKTQD (quy chế hiện hành từ khóa K63 trở đi)"
+                reg_label = "QĐ 712/QĐ-ĐHKTQD (quy chế áp dụng từ khóa K67)"
                 cite = "QD_712_2025_Quy_che_dao_tao_DHKTQD_Phan_1_Trang_1_33 p.20"
 
             if s2 >= 3.60:
@@ -898,7 +1028,8 @@ class Orchestrator:
             question.lower(),
         )
         if (
-            0.0 <= score <= 10.0
+            (cohort is None or cohort >= QD_712_FIRST_COHORT)
+            and 0.0 <= score <= 10.0
             and (
                 bool(
                     re.search(
@@ -972,7 +1103,7 @@ class Orchestrator:
         Handles queries where single-letter tokens (A, B, C, D, F) would otherwise be swamped in BM25
         by legal clause markers ('a)', 'b)'), e.g. 'bao nhiêu điểm thì được A', 'mấy điểm được B+',
         'điểm C là bao nhiêu điểm', 'bao nhiêu điểm thì bị F', 'bao nhiêu điểm thì qua môn'.
-        The grade conversion table is identical across QĐ 712 (K63+), QĐ 389 (K61–K62), and QĐ 1212 (K54–K60).
+        The grade conversion table is identical across QĐ 712 (K67+), QĐ 389 (K61–K62), and QĐ 1212 (K54–K60).
         """
         q_low = strip_accents(question).lower().strip()
         # Exclude unrelated domains, legal clause references ("điểm a khoản 1"), comparisons, and procedures
@@ -1240,14 +1371,15 @@ class Orchestrator:
                     s["detail"] = f"matched official contact → p={contact_ans.confidence:.2f}"
                 return contact_ans
 
-            # Khi hỏi khóa cũ (< K63) hoặc so sánh nhiều khóa, chuyển sang System 2 để lọc đúng phiên bản văn bản
-            from quycheneu.versioning import detect_cohorts
-
-            cohorts = [cohort] if cohort is not None else detect_cohorts(question)
-            if any(c < 63 for c in cohorts) or len(cohorts) > 1:
+            cohorts = detect_cohorts(question) or ([cohort] if cohort is not None else [])
+            if any(c < QD_712_FIRST_COHORT for c in cohorts) or len(cohorts) > 1:
+                return None
+            if any(detect_explicit_doc_or_year(question)) or _GRADE_EXCEPTION.search(strip_accents(question).lower()):
                 return None
             with tracer.span("s1.facts_lookup") as s:
-                m = match_fact(question, self.db.all_facts(session_id=session_id))
+                m = match_fact(question, [
+                    fact for fact in self.db.all_facts(session_id=session_id) if fact.validity_status == "active"
+                ])
                 p = p_route * m.score if m else 0.0
                 s["detail"] = (f"'{m.fact.attribute}' match={m.score:.2f} → p={p:.2f}" if m else "no match")
             if m and p >= tau:

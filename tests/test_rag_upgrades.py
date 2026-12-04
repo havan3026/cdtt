@@ -27,6 +27,38 @@ from quycheneu.types import INTENTS, Fact
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_retry_calls_model_only_when_new_relevant_evidence_reaches_prompt():
+    from types import SimpleNamespace
+
+    from quycheneu.agent.system2 import System2Agent
+    from quycheneu.guardrails import IDK
+    from quycheneu.observability import Tracer
+    from quycheneu.types import Chunk
+
+    old = Chunk(id=1, doc_id=1, doc_title="Quy chế", page=4, text="Sinh viên xem lịch học trên cổng đào tạo.")
+    new = Chunk(id=2, doc_id=1, doc_title="Quy chế", page=8, text="Học kỳ phụ được đăng ký tối đa 13 tín chỉ.")
+    pool = [old]
+    calls = []
+
+    def answer(question, chunks):
+        chosen = chunks[:1]
+        calls.append(chosen)
+        return new.text if new in chosen else IDK
+
+    reasoner = SimpleNamespace(name="ollama", answer=answer, answer_sources=lambda question, chunks: chunks[:1])
+    db = SimpleNamespace(courses=lambda: [], search=lambda *args, **kwargs: pool)
+    agent = System2Agent(db, reasoner, RulesEngine(), use_tools=False)
+    question = "Học kỳ phụ được đăng ký tối đa bao nhiêu tín chỉ?"
+    draft = agent.run(question, Tracer())
+    assert draft.text == IDK and len(calls) == 1
+    pool.append(new)
+    assert agent.run(question, Tracer(), widen=True, retry_from=draft.chunks).text == IDK
+    assert len(calls) == 1  # the new chunk did not reach the model's context
+    pool.reverse()
+    assert agent.run(question, Tracer(), widen=True, retry_from=draft.chunks).text == new.text
+    assert len(calls) == 2
+
+
 # ---------------------------------------------------------------------------
 # 1. Legal-aware chunking + overlap + adjacent continuation expansion
 # ---------------------------------------------------------------------------
@@ -143,6 +175,15 @@ def test_adjacent_continuation_expansion_and_dedup():
             assert hits2 and "15 tín chỉ" in hits2[0].text, (
                 f"Expected semicolon-ending list chunk to expand next chunk, got:\n{hits2[0].text if hits2 else None}"
             )
+
+            db.add_chunks(doc2, [
+                (9, "Điều 9. Thời hạn xét học bổng:", "Điều 9"),
+                (9, "a) Căn cứ thời hạn xét học bổng. " * 45 + "Mốc riêng là 75 ngày.", "Điều 9"),
+                (10, "Điều 10. Nguồn kinh phí khác.", "Điều 10"),
+            ])
+            hits3 = db.search("Điều 9 thời hạn xét học bổng mốc riêng 75 ngày", k=5, doc_title="QD_110_Hoc_bong")
+            assert any("Mốc riêng là 75 ngày" in chunk.text for chunk in hits3)
+            assert all("Nguồn kinh phí khác" not in chunk.text for chunk in hits3 if chunk.page == 9)
         finally:
             db.close()
 
@@ -713,9 +754,11 @@ def test_vietnamese_prompts_exam_eligibility_and_retry_efficiency():
             "điểm chuyên cần bao nhiêu thì bị cấm thi cuối kỳ",
         ):
             hits = app.db.search(q, k=5)
-            top2_text = " ".join(h.text.lower() for h in hits[:2])
-            assert hits and "điểm chuyên cần đạt từ 5 điểm" in top2_text and "điểm đánh giá quá trình" in top2_text, (
-                f"Expected BOTH QD_712 Điều 11 & Điều 12 in top 2 for {q!r}, got: {[(h.doc_title, h.page, h.topic) for h in hits[:3]]}"
+            prompt_candidates = hits[:3]
+            evidence = " ".join(h.text.lower() for h in prompt_candidates)
+            assert hits and "điểm chuyên cần đạt từ 5 điểm" in evidence and "điểm đánh giá quá trình" in evidence, (
+                f"Expected both conditions within the Ollama source budget for {q!r}, "
+                f"got: {[(h.doc_title, h.page, h.topic) for h in prompt_candidates]}"
             )
             ans = app.orchestrator.handle(q)
             assert ans.path == "S2", f"Open-ended explain query should run on System 2 (Agent), got {ans.path} for {q!r}"
@@ -723,8 +766,10 @@ def test_vietnamese_prompts_exam_eligibility_and_retry_efficiency():
             assert "chuyên cần" in ans.text.lower() and "5 điểm" in ans.text.lower(), (
                 f"Expected Điều 12 attendance condition for {q!r}, got: {ans.text}"
             )
-            assert "hoãn thi" not in " ".join(h.text.lower() for h in hits[:3]), (
-                f"Top-3 retrieval for exam eligibility should NOT include hoãn thi: {[(h.doc_title, h.page) for h in hits[:3]]}"
+            assert not any("hoãn thi" in h.doc_title.lower() or "hoãn thi" in (h.topic or "").lower()
+                           for h in prompt_candidates), (
+                f"Exam eligibility should not retrieve an absence-procedure source: "
+                f"{[(h.doc_title, h.page) for h in prompt_candidates]}"
             )
             assert "hoãn thi" not in ans.text[:500].lower(), (
                 f"Primary exam eligibility answer should NOT confuse with hoãn thi: {ans.text[:500]}"
@@ -749,14 +794,17 @@ def test_vietnamese_prompts_exam_eligibility_and_retry_efficiency():
         s2_mid_prompt = build_answer_user_prompt(
             "huhu mình lỡ bị điểm kém giữa kỳ thì cuối kỳ có được đi thi không", s2_mid_hits
         )
-        assert "10%" in s2_mid_prompt and "40%" in s2_mid_prompt and "tách biệt" in s2_mid_prompt.lower()
+        assert "tách biệt điểm chuyên cần" in s2_mid_prompt.lower()
+        assert "10%" not in s2_mid_prompt.split("Câu hỏi:")[-1]
+        assert "40%" not in s2_mid_prompt.split("Câu hỏi:")[-1]
 
         s2_preg_hits = app.db.search("mình lỡ có bầu rồi thì có được đi học tiếp không", k=3)
         assert s2_preg_hits and "thai sản" in s2_preg_hits[0].text.lower() and "nghỉ học tạm thời" in s2_preg_hits[0].text.lower(), (
             f"Expected QD_712 p.21 Điều 20 at rank 1 for pregnancy query, got: {[(h.doc_title, h.page) for h in s2_preg_hits]}"
         )
         s2_preg_prompt = build_answer_user_prompt("mình lỡ có bầu rồi thì có được đi học tiếp không", s2_preg_hits)
-        assert "thai sản" in s2_preg_prompt.lower() and "không cấm" in s2_preg_prompt.lower()
+        assert "thai sản" in s2_preg_prompt.lower()
+        assert "không cấm" not in s2_preg_prompt.split("Câu hỏi:")[-1].lower()
 
         # 6) Screenshot regression suite: System-2 pregnancy & accident leave + short System-1 chitchat/thanks/confusion
         sid_chat = "test-screenshot-replay"

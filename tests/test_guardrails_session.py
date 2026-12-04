@@ -13,7 +13,8 @@ from quycheneu.ingest import ingest_file
 
 def test_official_contacts_allowed_and_private_pii_always_redacted():
     text = (
-        "Liên hệ Phòng Quản lý đào tạo qua email tuyensinhchinhsuy@neu.edu.vn, chuyên viên htha@neu.edu.vn hoặc số (024) 36280280 [1]. "
+        "Liên hệ Phòng Quản lý đào tạo qua email tuyensinhchinhsuy@neu.edu.vn, "
+        "ThS. Phạm Đức Minh qua minhpd@neu.edu.vn hoặc số (024) 36280280 [1]. "
         "Email cá nhân ca_nhan@gmail.com, email sinh viên 11223456@st.neu.edu.vn, SĐT riêng 0938798668, CCCD 001203045678 [1]."
     )
     # Even when user directly requests email, phone, and CCCD in the question:
@@ -22,7 +23,7 @@ def test_official_contacts_allowed_and_private_pii_always_redacted():
 
     # Official unit contacts & institutional work emails (@neu.edu.vn) MUST remain visible
     assert "tuyensinhchinhsuy@neu.edu.vn" in cleaned
-    assert "htha@neu.edu.vn" in cleaned
+    assert "ThS. Phạm Đức Minh qua minhpd@neu.edu.vn" in cleaned
     assert "(024) 36280280" in cleaned
 
     # Private personal email (@gmail.com), student email (@st.neu.edu.vn), personal mobile phone, and CCCD MUST be redacted
@@ -35,6 +36,26 @@ def test_official_contacts_allowed_and_private_pii_always_redacted():
     assert "[REDACTED:cccd]" in cleaned
     assert not verdict.passed
     assert "blocked direct request" in verdict.detail
+
+
+def test_work_email_requires_an_exact_source_and_cites_it():
+    from quycheneu.agent.system2 import cited_refs
+    from quycheneu.decision.grounding import Grounder
+    from quycheneu.guardrails import ground_answer
+    from quycheneu.types import Chunk
+
+    text = "Sinh viên liên hệ chuyên viên phụ trách thắc mắc về điểm qua email minhpd@neu.edu.vn."
+    source = Chunk(id=1, doc_id=1, doc_title="QT-21", page=1, text=text)
+    distractor = Chunk(id=2, doc_id=2, doc_title="QT-22", page=1, text=text.split(" qua email")[0])
+    grounder = Grounder()
+    assert ground_answer(text, [source, distractor], grounder).verdict.passed
+    wrong = text.replace("minhpd@", "minhdp@")
+    assert not ground_answer(wrong, [source, distractor], grounder).verdict.passed
+    mixed = f"{text} {wrong}"
+    assert not ground_answer(mixed, [source], grounder, policy="abstain").verdict.passed
+    assert ground_answer(mixed, [source], grounder, policy="adaptive").text == text
+    assert cited_refs(text, [distractor, source]) == ["QT-21 p.1"]
+    assert cited_refs(f"{text[:-1]} [1].", [distractor, source]) == ["QT-21 p.1"]
 
 
 def test_vietnamese_pii_patterns_order_and_formats():
@@ -59,6 +80,53 @@ def test_vietnamese_pii_patterns_order_and_formats():
     # 4. CCCD (12 digits with/without spaces) still works cleanly
     cccd = redact("CCCD: 0012 0304 5678 và 001203045678")
     assert cccd == "CCCD: [REDACTED:cccd] và [REDACTED:cccd]", cccd
+
+
+def test_grounding_keeps_supported_partial_answer_and_rejects_inverted_leave_rule():
+    from quycheneu.decision.grounding import Grounder
+    from quycheneu.guardrails import ground_answer, is_abstention_text
+    from quycheneu.types import Chunk
+
+    source = Chunk(
+        id=1, doc_id=1, doc_title="QĐ 712", page=22,
+        text="Thời gian nghỉ học tạm thời vì nhu cầu cá nhân được tính vào thời gian học chính thức.",
+    )
+    grounder = Grounder(rule="lexical")
+    supported = source.text.rstrip(".") + " [1]."
+    partial = f"{supported} Mình chưa tìm thấy thông tin về thời hạn nộp đơn."
+    assert not is_abstention_text(partial)
+    assert ground_answer(partial, [source], grounder).text == partial
+
+    inverted = "Nếu bạn nghỉ học tạm thời một năm vì lý do cá nhân thì thời gian đó sẽ không được tính vào thời gian học tối đa."
+    assert not ground_answer(inverted, [source], grounder).verdict.passed
+
+    omission = "Đối với K67: Quy chế đào tạo năm 2025 (QĐ 712) không đề cập cụ thể về thời gian nghỉ học tạm thời."
+    assert not ground_answer(omission, [source], grounder).verdict.passed
+    assert ground_answer(f"{supported} {omission}", [source], grounder, policy="adaptive").text == supported
+    assert not ground_answer(omission.replace("đề cập cụ thể", "quy định cụ thể"), [source], grounder).verdict.passed
+    assert not ground_answer("Số đoạn có căn cứ: 1.", [source], grounder).verdict.passed
+    credits = "Học kỳ phụ: tối đa 13 tín chỉ và không quy định mức tối thiểu."
+    credit_source = Chunk(id=2, doc_id=1, doc_title="QĐ 712", page=8, text=credits)
+    assert ground_answer(credits, [credit_source], grounder).verdict.passed
+
+    mixed = "Mình chưa tìm thấy thông tin, nhưng sinh viên phải nộp 500 triệu đồng."
+    assert not is_abstention_text(mixed)
+    assert not ground_answer(mixed, [source], grounder).verdict.passed
+
+    from quycheneu.decision.grounding import lexical_coverage
+
+    rule = ["Thời hạn ra quyết định cấp học bổng không quá 3 tháng sau khi kết thúc thi, Điều 4."]
+    assert lexical_coverage("Quyết định cấp học bổng trong ba tháng sau khi kết thúc thi.", rule) > 0.6
+    assert lexical_coverage("Quyết định cấp học bổng trong bốn tháng sau khi kết thúc thi.", rule) == 0
+
+    from quycheneu.decision.grounding import compatible_constraints
+
+    split_limits = ["Tối đa 2 lần liên tiếp.", "Không quá 4 lần không liên tiếp."]
+    assert not compatible_constraints("Vượt quá 2 lần liên tiếp hoặc 4 lần không liên tiếp.", split_limits)
+    assert compatible_constraints("Tối đa 02 năm.", ["Tối đa hai năm."])
+    assert not Grounder(rule="combined").decide(
+        {"constraints": False, "lexical": 0.9, "embedding": 0.99}
+    ).label == "yes"
 
 
 def test_admin_library_vs_student_session_personal_documents(tmp_path: Path):

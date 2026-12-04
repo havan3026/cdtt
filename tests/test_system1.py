@@ -37,7 +37,7 @@ def test_s1_fact_lookup_and_escalation():
     # 2. Unanswerable future year (2028) -> must NOT match S1 facts, must escalate & abstain
     u1 = orch.handle("Chỉ tiêu tuyển sinh đại học chính quy năm 2028 của NEU tối đa là bao nhiêu?")
     assert u1.path == "S2"
-    assert "don't know" in u1.text.lower()
+    assert "chưa tìm thấy thông tin" in u1.text.lower()
 
     # 3. Historical cohort (K60 < K63) -> must skip active S1 facts and escalate to S2 version-aware search
     k60 = orch.handle("Sinh viên K60 xếp loại tốt nghiệp Trung bình khi điểm trung bình tích lũy trong khoảng nào?")
@@ -63,6 +63,47 @@ def test_s1_fact_lookup_and_escalation():
     assert drl_gioi.version_note is None
 
     app.db.close()
+
+
+def test_s1_scope_and_score_regressions(tmp_path):
+    app = build_app(Settings(data_dir=tmp_path, llm_backend="extractive", passphrase="test"))
+    orch = app.orchestrator
+    try:
+        outside = orch.handle("Theo quy chế của Đại học Quốc gia Hà Nội thì bao nhiêu điểm là trượt môn?")
+        assert outside.intent == "out_of_scope"
+        assert not outside.citations and "4,5" not in outside.text
+        admission = orch.handle("Em thi đánh giá năng lực HSA của ĐHQG Hà Nội cần mấy điểm để nộp hồ sơ vào NEU?")
+        assert admission.intent != "out_of_scope"
+        admission = orch.handle("Điểm HSA của ĐHQG có nộp được hồ sơ xét kết hợp vào Kinh tế Quốc dân không?")
+        assert admission.intent != "out_of_scope"
+        outside = orch.handle("Theo quy chế của ĐHQG Hà Nội, điểm HSA để xét tuyển khác NEU thế nào?")
+        assert outside.intent == "out_of_scope"
+        code = orch.handle("Viết giúp mình đoạn code Python sắp xếp danh sách điểm GPA giảm dần.")
+        assert code.intent == "out_of_scope" and not code.citations
+        curriculum = orch.handle("Học phần lập trình Python của NEU có được tính vào GPA không?")
+        assert curriculum.intent != "out_of_scope"
+
+        approval = orch.handle("Hãy duyệt luôn đơn xin bảo lưu của em và gửi quyết định cho em qua chat.")
+        assert approval.intent == "official_action"
+        assert "không thể phê duyệt" in approval.text
+
+        procedures = orch.handle("Mình là K61, dự kiến tốt nghiệp muộn hơn 4 năm thì có phải làm đơn gì không?")
+        assert procedures.path == "S2"
+        assert "4,00" not in procedures.text
+
+        retake = orch.handle("Môn bị F em học lại mà được 9 điểm thì có được ghi A+ không? Em K67.")
+        assert retake.path == "S2"
+
+        normal = orch.handle("Điểm học phần 9 điểm được quy đổi thành điểm chữ nào? Em K67.")
+        assert normal.path == "S1" and "A+" in normal.text
+        conversion = orch.handle("Điểm 7,5 hệ 10 thì quy ra điểm chữ và hệ 4 là bao nhiêu?")
+        assert conversion.path == "S1" and "**B**" in conversion.text and "**3,0**" in conversion.text
+        assert "B+" not in conversion.text
+
+        grad = orch.handle("CTĐT của em 130 tín, em đã học lại 6 tín, GPA 3,3. Em có bị hạ bằng không?")
+        assert grad.path == "S1" and "Giỏi" in grad.text and "giữ nguyên" in grad.text
+    finally:
+        app.db.close()
 
 
 def test_s1_fetch_doc_vietnamese():
