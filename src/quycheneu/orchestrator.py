@@ -28,7 +28,7 @@ from quycheneu.decision.policy_lookup import lookup_policy
 from quycheneu.decision.text import norm_set, normalize_student_query, overlap_f1
 from quycheneu.guardrails import IDK, GroundingResult, check_input, check_pii, ground_answer, is_abstention_text
 from quycheneu.guardrails.pii import redact
-from quycheneu.llm.base import Reasoner, is_english_question
+from quycheneu.llm.base import Reasoner, is_english_question, llm_usage_scope
 from quycheneu.memory import ConversationMemory
 from quycheneu.observability import Tracer
 from quycheneu.storage import Database, strip_accents
@@ -82,7 +82,9 @@ class Orchestrator:
         )
         self._agents: dict[tuple, System2Agent] = {}
         self._sessions: dict[str, ConversationMemory] = {}
+        self._session_last_used: dict[str, float] = {}
         self._session_locks: dict[str, threading.RLock] = {}
+        self._max_cached_sessions: int = 512
         self._state_lock = threading.RLock()
 
     def _session_lock(self, session_id: str) -> threading.RLock:
@@ -91,16 +93,56 @@ class Orchestrator:
             if lk is None:
                 lk = threading.RLock()
                 self._session_locks[session_id] = lk
+            self._session_last_used[session_id] = time.time()
             return lk
 
     def get_memory(self, session_id: str = "default") -> ConversationMemory:
-        """Return the persistent ConversationMemory for `session_id`."""
+        """Return the persistent ConversationMemory for `session_id` (LRU-bounded in RAM, backed by SQLite)."""
+        now = time.time()
         with self._state_lock:
             if session_id not in self._sessions:
+                if len(self._sessions) >= self._max_cached_sessions:
+                    oldest_sid = min(
+                        self._sessions.keys(),
+                        key=lambda sid: self._session_last_used.get(sid, 0.0),
+                    )
+                    self._sessions.pop(oldest_sid, None)
+                    self._session_last_used.pop(oldest_sid, None)
+                    self._evict_unlocked_session_lock(oldest_sid)
                 self._sessions[session_id] = ConversationMemory(
                     max_turns=self.settings.memory_turns, session_id=session_id, db=self.db
                 )
+            self._session_last_used[session_id] = now
             return self._sessions[session_id]
+
+    def _evict_unlocked_session_lock(self, session_id: str) -> None:
+        """Drop an idle session lock safely without disturbing any thread currently holding it (caller holds `_state_lock`)."""
+        lk = self._session_locks.get(session_id)
+        if lk is not None and lk.acquire(blocking=False):
+            try:
+                self._session_locks.pop(session_id, None)
+            finally:
+                lk.release()
+
+    def prune_idle_sessions(self, max_idle_hours: float = 12.0) -> int:
+        """Evict idle chat-only sessions from in-memory caches to keep RAM bounded."""
+        cutoff = time.time() - max(0.0, max_idle_hours) * 3600.0
+        pruned = 0
+        with self._state_lock:
+            stale = [
+                sid for sid in list(self._sessions.keys())
+                if self._session_last_used.get(sid, 0.0) <= cutoff
+            ]
+            for sid in stale:
+                self._sessions.pop(sid, None)
+                self._session_last_used.pop(sid, None)
+                self._evict_unlocked_session_lock(sid)
+                pruned += 1
+            for sid in list(self._session_locks.keys()):
+                if sid not in self._sessions and self._session_last_used.get(sid, 0.0) <= cutoff:
+                    self._session_last_used.pop(sid, None)
+                    self._evict_unlocked_session_lock(sid)
+        return pruned
 
     def clear_memory(self, session_id: str | None = None) -> None:
         """Clear conversation history for one session, or all sessions when `session_id` is None."""
@@ -112,6 +154,7 @@ class Orchestrator:
                     self.db.clear_memory_turns(session_id)
             else:
                 self._sessions.clear()
+                self._session_last_used.clear()
                 self.db.clear_memory_turns(None)
 
     @staticmethod
@@ -124,15 +167,17 @@ class Orchestrator:
             self.clear_memory(session_id)
             with self._state_lock:
                 self._sessions.pop(session_id, None)
+                self._session_last_used.pop(session_id, None)
             deactivated = self.db.deactivate_session_documents(session_id, vault=self.vault)
             export_dir = self.settings.data_dir / "exports" / self._session_export_dir(session_id)
             if export_dir.exists():
                 shutil.rmtree(export_dir, ignore_errors=True)
-            if deactivated:
-                from quycheneu.graph import KnowledgeGraph
-
-                KnowledgeGraph(self.db).rebuild()
-            return deactivated
+        # Drop the session lock after releasing it; KnowledgeGraph only indexes global docs (session_id IS NULL)
+        # so personal session teardown does not need a full global KG rebuild.
+        with self._state_lock:
+            if session_id not in self._sessions:
+                self._evict_unlocked_session_lock(session_id)
+        return deactivated
 
     def handle(self, question: str, *, mode: Mode = "ours", guardrails: bool = True,
                tau: float | None = None, memory: ConversationMemory | None = None,
@@ -153,16 +198,26 @@ class Orchestrator:
         tau = self.settings.tau_fast if tau is None else tau
         start, calls_before = time.perf_counter(), self.reasoner.calls
         tokens_before = getattr(self.reasoner, "tokens", 0)
-        with tracer.request(mode=mode, guardrails=guardrails, tau=tau) as root:
+        stream_state = {"emitted": False}
+        with llm_usage_scope() as llm_usage, tracer.request(mode=mode, guardrails=guardrails, tau=tau) as root:
             answer = self._handle(question, mode, guardrails, tracer, tau,
                                   memory=memory, session_id=eff_session,
-                                  on_token=on_token)
+                                  on_token=on_token, stream_state=stream_state)
             root.update(path=answer.path, intent=answer.intent, confidence=round(answer.confidence, 4))
         answer.trace = tracer.steps
         answer.trace_id = tracer.trace_id
         answer.latency_ms = (time.perf_counter() - start) * 1000
-        answer.llm_calls = max(0, self.reasoner.calls - calls_before)
-        answer.llm_tokens = max(0, getattr(self.reasoner, "tokens", 0) - tokens_before)
+        # Prefer thread-isolated usage counters; fall back to instance delta for custom/mock reasoners.
+        answer.llm_calls = (
+            int(llm_usage["calls"])
+            if llm_usage["calls"] > 0
+            else max(0, self.reasoner.calls - calls_before)
+        )
+        answer.llm_tokens = (
+            int(llm_usage["tokens"])
+            if llm_usage["tokens"] > 0
+            else max(0, getattr(self.reasoner, "tokens", 0) - tokens_before)
+        )
         if mode != "plain" and not is_english_question(question):
             if answer.text == IDK:
                 answer.text = "Mình chưa tìm thấy thông tin đủ để trả lời trong tài liệu hiện có."
@@ -171,7 +226,7 @@ class Orchestrator:
         self._store_trace(question, answer)
         self.db.audit("ask", f"trace={answer.trace_id[:12]} path={answer.path} intent={answer.intent} "
                              f"q={redact(question)[:80]!r}")
-        if guardrails and on_token is not None and answer.path == "S2":
+        if guardrails and on_token is not None and answer.path == "S2" and not stream_state["emitted"]:
             on_token(answer.text)
         return answer
 
@@ -180,7 +235,11 @@ class Orchestrator:
         g_verdict = next((v for v in answer.guard_verdicts if v.guard == "grounding"), None)
         g_score = round(float(g_verdict.score), 3) if g_verdict is not None else None
         is_idk = 1 if (answer.text.strip() == IDK or is_abstention_text(answer.text)) else 0
-        g2_trimmed = 1 if (g_verdict is not None and (not g_verdict.passed or "trimmed" in (g_verdict.detail or "").lower() or float(g_verdict.score) < 0.7)) else 0
+        g_detail = (g_verdict.detail or "").lower() if g_verdict is not None else ""
+        g2_trimmed = 1 if (
+            g_verdict is not None
+            and (not g_verdict.passed or "trimmed" in g_detail or "dropped" in g_detail or float(g_verdict.score) < 0.7)
+        ) else 0
         self.db.add_trace({
             "trace_id": answer.trace_id, "ts": time.time(), "question": redact(question), "path": answer.path,
             "intent": answer.intent, "confidence": answer.confidence, "latency_ms": answer.latency_ms,
@@ -199,9 +258,11 @@ class Orchestrator:
                                                  use_tools=self.settings.agent_tools)
             return self._agents[key]
 
-    def _ground(self, text: str, chunks) -> GroundingResult:
+    def _ground(self, text: str, chunks, *, question: str | None = None) -> GroundingResult:
+        reranker = self.db.reranker if self.db._should_use_reranker() else None
         return ground_answer(text, chunks, self.grounder, policy=self.settings.grounding_policy,
-                             threshold=self.settings.tau_grounding)
+                             threshold=self.settings.tau_grounding, question=question,
+                             reranker=reranker)
 
     def system1_candidate(self, question: str) -> Answer | None:
         """What System 1 would answer on its own, with its confidence, ignoring the threshold.
@@ -217,7 +278,8 @@ class Orchestrator:
     def _handle(self, question: str, mode: Mode, guardrails: bool, tracer: Tracer, tau: float,
                 memory: ConversationMemory | None = None,
                 session_id: str | None = None,
-                on_token: Callable[[str], None] | None = None) -> Answer:
+                on_token: Callable[[str], None] | None = None,
+                stream_state: dict[str, bool] | None = None) -> Answer:
         agent = self._agent(guardrails)
         clean_q = normalize_student_query(question)
         if mode == "plain":
@@ -375,33 +437,47 @@ class Orchestrator:
                           f"tau={tau})"
         contact_chunk = self._official_contact_chunk(effective_q)
         extra_chunks = [contact_chunk] if contact_chunk is not None else None
+        # For guarded `trim` mode, stream verified, PII-redacted sentences live to cut TTFT while preventing leaks.
+        use_guarded_stream = bool(guardrails and on_token is not None and self.settings.grounding_policy == "trim")
         draft = agent.run(effective_q, tracer, intent=intent_label, history=history_ctx,
                           session_id=session_id, cohort=active_cohort,
-                          on_token=None if guardrails else on_token, extra_chunks=extra_chunks)
+                          on_token=on_token if (use_guarded_stream or not guardrails) else None,
+                          stream_grounder=self.grounder if use_guarded_stream else None,
+                          stream_threshold=self.settings.tau_grounding,
+                          extra_chunks=extra_chunks)
+        if stream_state is not None and draft.streamed:
+            stream_state["emitted"] = True
         verdicts += draft.verdicts
         text, citations = draft.text, draft.citations
 
         if guardrails:
             with tracer.span("s1.guard.grounding") as s:
-                g = self._ground(text, draft.chunks)
+                g = self._ground(text, draft.chunks, question=effective_q)
                 s["detail"] = f"{g.verdict.detail} (score={g.verdict.score:.2f})"
             retry_abstention = (g.text == IDK and self.settings.retry_abstentions
                                 and getattr(self.reasoner, "name", "") == "ollama")
             if not g.verdict.passed or retry_abstention:
+                if stream_state is not None:
+                    stream_state["emitted"] = False
                 with tracer.span("s2.retry") as s:
                     s["detail"] = "searching wider after abstention or unsupported answer"
                     try:
                         retry = agent.run(effective_q, tracer, intent=intent_label, widen=True,
                                           history=history_ctx, session_id=session_id, cohort=active_cohort,
+                                          on_token=on_token if use_guarded_stream else None,
+                                          stream_grounder=self.grounder if use_guarded_stream else None,
+                                          stream_threshold=self.settings.tau_grounding,
                                           retry_from=draft.chunks, extra_chunks=extra_chunks)
                     except LLMUnavailableError:
                         s["detail"] = "retry backend unavailable; keeping initial verdict"
                     else:
                         verdicts.extend(retry.verdicts)
-                        checked_retry = self._ground(retry.text, retry.chunks)
+                        checked_retry = self._ground(retry.text, retry.chunks, question=effective_q)
                         s["detail"] = checked_retry.verdict.detail
                         if checked_retry.verdict.passed and checked_retry.text != IDK:
                             draft, g = retry, checked_retry
+                            if stream_state is not None and retry.streamed:
+                                stream_state["emitted"] = True
             if g.verdict.passed:
                 text = g.text
                 citations = [] if text.strip() == IDK else cited_refs(text, draft.chunks)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -13,7 +14,9 @@ from quycheneu.llm.base import (
     PLAN_SYSTEM,
     build_answer_user_prompt,
     contains_cjk,
+    get_http_client,
     parse_plan_queries,
+    record_llm_usage,
     sanitize_non_cjk_response,
     strip_cjk_delta,
 )
@@ -183,13 +186,21 @@ class OllamaReasoner:
 
     def __init__(self, model: str, url: str = "http://localhost:11434", timeout: float = 300.0):
         self.model, self.url, self.timeout = model, url.rstrip("/"), timeout
+        self._lock = threading.Lock()
         self.calls = 0
         self.tokens = 0  # prompt + completion tokens, for cost/latency research (RQ2)
+
+    def _add_stats(self, *, calls: int = 0, tokens: int = 0) -> None:
+        with self._lock:
+            self.calls += calls
+            self.tokens += tokens
+        record_llm_usage(calls=calls, tokens=tokens)
 
     def _chat(self, system: str, user: str, *, json_mode: bool = False,
               on_token: Callable[[str], None] | None = None,
               allow_cjk: bool = False) -> str:
         stream_mode = on_token is not None and not json_mode
+        prompt_chars = len(system) + len(user)
         payload = {
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -198,19 +209,91 @@ class OllamaReasoner:
             "options": {
                 "temperature": 0,
                 "repeat_penalty": 1.15,
-                "num_ctx": 4096,
+                "num_ctx": 3072 if prompt_chars <= 2800 else 4096,
                 "num_predict": 100 if json_mode else 260,
             },
         }
         if json_mode:
             payload["format"] = "json"
+        self._add_stats(calls=1)
+        client = get_http_client()
+        if client is not None:
+            import httpx
+
+            endpoint = f"{self.url}/api/chat"
+            try:
+                if stream_mode:
+                    parts: list[str] = []
+                    with client.stream("POST", endpoint, json=payload, timeout=self.timeout) as resp:
+                        if resp.status_code >= 400:
+                            body = ""
+                            try:
+                                body = json.loads(resp.read().decode("utf-8", errors="replace")).get("error", "")
+                            except Exception:
+                                pass
+                            detail = f" (chi tiết từ Ollama: {body})" if body else f" (HTTP {resp.status_code})"
+                            raise LLMUnavailableError(
+                                f"Ollama báo lỗi khi chạy model '{self.model}'{detail}. "
+                                "Thường do thiếu RAM/VRAM cho model 7B; hãy chuyển sang model 3B: "
+                                "`$env:QUYCHENEU_LLM_MODEL='qwen2.5:3b'` hoặc chạy offline: `$env:QUYCHENEU_LLM='extractive'`."
+                            )
+                        for line in resp.iter_lines():
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                chunk = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            delta = str((chunk.get("message") or {}).get("content") or "")
+                            if delta:
+                                clean_delta = strip_cjk_delta(delta, allow_cjk=allow_cjk)
+                                if clean_delta:
+                                    parts.append(clean_delta)
+                                    try:
+                                        on_token(clean_delta)
+                                    except Exception:
+                                        pass
+                            if chunk.get("done"):
+                                tok_inc = int(chunk.get("prompt_eval_count", 0)) + int(chunk.get("eval_count", 0))
+                                self._add_stats(tokens=tok_inc)
+                    return "".join(parts).strip()
+                resp = client.post(endpoint, json=payload, timeout=self.timeout)
+                if resp.status_code >= 400:
+                    body = ""
+                    try:
+                        body = resp.json().get("error", "")
+                    except Exception:
+                        pass
+                    detail = f" (chi tiết từ Ollama: {body})" if body else f" (HTTP {resp.status_code})"
+                    raise LLMUnavailableError(
+                        f"Ollama báo lỗi khi chạy model '{self.model}'{detail}. "
+                        "Thường do thiếu RAM/VRAM cho model 7B; hãy chuyển sang model 3B: "
+                        "`$env:QUYCHENEU_LLM_MODEL='qwen2.5:3b'` hoặc chạy offline: `$env:QUYCHENEU_LLM='extractive'`."
+                    )
+                data = resp.json()
+                tok_inc = int(data.get("prompt_eval_count", 0)) + int(data.get("eval_count", 0))
+                self._add_stats(tokens=tok_inc)
+                return data["message"]["content"].strip()
+            except LLMUnavailableError:
+                raise
+            except httpx.TimeoutException as exc:
+                raise LLMUnavailableError(
+                    f"Ollama model '{self.model}' bị quá thời gian chờ (Timeout sau {self.timeout:.0f}s). "
+                    "Bạn có thể chuyển sang model nhẹ hơn: `$env:QUYCHENEU_LLM_MODEL='qwen2.5:3b'` hoặc chạy offline: `$env:QUYCHENEU_LLM='extractive'`."
+                ) from exc
+            except (httpx.HTTPError, KeyError, ValueError) as exc:
+                raise LLMUnavailableError(
+                    f"Could not reach Ollama model '{self.model}' at {self.url}. Is `ollama serve` running and "
+                    f"the model pulled (`ollama pull {self.model}`)? Or set QUYCHENEU_LLM=extractive."
+                ) from exc
+
         req = urllib.request.Request(f"{self.url}/api/chat", data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json"})
-        self.calls += 1
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 if stream_mode:
-                    parts: list[str] = []
+                    parts = []
                     for raw_line in resp:
                         line = raw_line.decode("utf-8", errors="replace").strip()
                         if not line:
@@ -229,10 +312,12 @@ class OllamaReasoner:
                                 except Exception:
                                     pass
                         if chunk.get("done"):
-                            self.tokens += int(chunk.get("prompt_eval_count", 0)) + int(chunk.get("eval_count", 0))
+                            tok_inc = int(chunk.get("prompt_eval_count", 0)) + int(chunk.get("eval_count", 0))
+                            self._add_stats(tokens=tok_inc)
                     return "".join(parts).strip()
                 data = json.loads(resp.read())
-            self.tokens += int(data.get("prompt_eval_count", 0)) + int(data.get("eval_count", 0))
+            tok_inc = int(data.get("prompt_eval_count", 0)) + int(data.get("eval_count", 0))
+            self._add_stats(tokens=tok_inc)
             return data["message"]["content"].strip()
         except urllib.error.HTTPError as exc:
             body = ""
@@ -267,28 +352,126 @@ class OllamaReasoner:
         return parse_plan_queries(raw, question, max_queries=3)
 
     def answer(self, question: str, chunks: list[Chunk], *, history: str = "",
-               on_token: Callable[[str], None] | None = None) -> str:
+               on_token: Callable[[str], None] | None = None,
+               prepared: bool = False) -> str:
         if not chunks:
             from quycheneu.guardrails import IDK
 
             return IDK
-        compact = self.answer_sources(question, chunks)
+        compact = chunks if prepared else self.answer_sources(question, chunks)
         user = build_answer_user_prompt(question, compact, history=history)
         raw = self._chat(OLLAMA_ANSWER_SYSTEM, user, on_token=on_token, allow_cjk=contains_cjk(question))
         return sanitize_non_cjk_response(raw, question)
 
     @staticmethod
     def answer_sources(question: str, chunks: list[Chunk]) -> list[Chunk]:
-        """Keep complete leading excerpts within the local model's prompt budget."""
+        """Select a lean, low-noise subset of excerpts within the local model's prompt budget.
+
+        Small local models (e.g. 3B on CPU) lose focus and suffer ~2x slower prefill when fed
+        unrelated 3rd chunks (distractors). Keep injected facts, prune noisy trailing chunks that
+        trail far in score or add no missing coverage, and rescue rank-4 chunks that supply
+        missing query terms.
+        """
+        from quycheneu.decision.text import normalize_student_query
+        from quycheneu.storage.db import content_tokens_ascii
         from quycheneu.versioning import detect_cohorts, detect_document_numbers
 
+        if not chunks:
+            return []
+
+        norm_q = normalize_student_query(question)
         lead_facts = 0
         while lead_facts < min(len(chunks), 2) and chunks[lead_facts].id <= -100:
             lead_facts += 1
-        comparison = any(cue in question.lower() for cue in
-                         ("so sánh", "khác nhau", "phân biệt", " vs ", "so sanh", "khac nhau", "phan biet"))
-        comparison = comparison or len(detect_document_numbers(question)) > 1 or len(detect_cohorts(question)) > 1
-        limits = (320,) * lead_facts + (1250, 1250, 1250) + ((900,) if comparison else ())
+
+        comparison = any(
+            cue in norm_q.lower()
+            for cue in ("so sánh", "khác nhau", "phân biệt", " vs ", "so sanh", "khac nhau", "phan biet")
+        )
+        comparison = comparison or len(detect_document_numbers(norm_q)) > 1 or len(detect_cohorts(norm_q)) > 1
+
+        if comparison:
+            selected = list(chunks[: lead_facts + 4])
+            doc_selected = selected[lead_facts:]
+            raw_doc_limits = [920, 920, 760, 760][: len(doc_selected)]
+        else:
+            q_toks = {
+                t for t in content_tokens_ascii(norm_q)
+                if not re.fullmatch(r"k?\d{2}", t) and t not in {"khoa", "khi", "nao", "lam", "sao", "phai", "the", "duoc", "khong"}
+            }
+            if not q_toks:
+                q_toks = set(content_tokens_ascii(norm_q))
+
+            doc_pool = list(chunks[lead_facts:])
+            if not doc_pool:
+                selected = list(chunks[:lead_facts])
+                doc_selected = []
+                raw_doc_limits = []
+            else:
+                def _is_procedure_sheet(ch: Chunk) -> bool:
+                    return bool(re.match(r"^\d{1,2}\.", (ch.doc_title or "").strip()))
+
+                c1 = doc_pool[0]
+                c1_toks = set(content_tokens_ascii(c1.text))
+                chosen_docs: list[Chunk] = [c1]
+                covered_toks = set(c1_toks)
+
+                # Decide whether to include chunk #2
+                if len(doc_pool) >= 2:
+                    c2 = doc_pool[1]
+                    c2_toks = set(content_tokens_ascii(c2.text))
+                    c2_novel = len((q_toks - covered_toks) & c2_toks)
+                    score_gap2 = (c1.score - c2.score) if (c1.score > 0 and c2.score > 0) else 0.0
+                    c1_fully_covers = bool(q_toks) and len(q_toks - c1_toks) == 0 and len(c1.text) >= 750
+                    c2_is_unrelated_noise = (
+                        c2.doc_id != c1.doc_id
+                        and not _is_procedure_sheet(c2)
+                        and c2_novel == 0
+                        and (c1_fully_covers or score_gap2 > 10.0)
+                    )
+                    if not c2_is_unrelated_noise and not (score_gap2 > 12.0 and c2_novel < 2):
+                        chosen_docs.append(c2)
+                        covered_toks |= c2_toks
+
+                # Decide whether to include chunk #3 or rescue chunk #4 (without dragging in distractors)
+                missing_toks = q_toks - covered_toks
+                if len(doc_pool) >= 3 and len(chosen_docs) == 2:
+                    c3 = doc_pool[2]
+                    c3_toks = set(content_tokens_ascii(c3.text))
+                    c3_novel = len(missing_toks & c3_toks)
+                    score_gap3 = (c1.score - c3.score) if (c1.score > 0 and c3.score > 0) else 0.0
+                    same_doc_c3 = c3.doc_id in {c1.doc_id, chosen_docs[1].doc_id}
+                    keep_c3 = (
+                        c3_novel >= 2
+                        or (score_gap3 <= 6.0 and same_doc_c3 and (c3_novel >= 1 or len(c1.text) < 700 or len(chosen_docs[1].text) < 700))
+                        or (score_gap3 <= 4.0 and c3_novel >= 1)
+                    )
+                    if keep_c3:
+                        chosen_docs.append(c3)
+                        covered_toks |= c3_toks
+                        missing_toks = q_toks - covered_toks
+
+                if len(doc_pool) >= 4 and len(missing_toks) >= 2 and len(chosen_docs) < 3:
+                    c4 = doc_pool[3]
+                    c4_toks = set(content_tokens_ascii(c4.text))
+                    if len(missing_toks & c4_toks) >= 2:
+                        chosen_docs.append(c4)
+
+                selected = list(chunks[:lead_facts]) + chosen_docs
+                doc_selected = chosen_docs
+                base_limits = (1100, 820, 760, 640)
+                raw_doc_limits = list(base_limits[: len(doc_selected)])
+                # Carry unused budget from short chunks (e.g. 570-char Điều 3) to longer chunks in the same prompt
+                spare = sum(max(0, lim - len(c.text)) for c, lim in zip(doc_selected, raw_doc_limits))
+                for idx, c in enumerate(doc_selected):
+                    if spare <= 0:
+                        break
+                    need = max(0, min(1150, len(c.text)) - raw_doc_limits[idx])
+                    give = min(spare, need)
+                    raw_doc_limits[idx] += give
+                    spare -= give
+
+        limits = (320,) * lead_facts + tuple(raw_doc_limits)
         return [
             Chunk(
                 id=c.id, doc_id=c.doc_id, doc_title=c.doc_title, page=c.page,
@@ -299,7 +482,7 @@ class OllamaReasoner:
                 ),
                 course=c.course, kind=c.kind, score=c.score, label=c.label,
             )
-            for c, lim in zip(chunks, limits)
+            for c, lim in zip(selected, limits)
         ]
 
 

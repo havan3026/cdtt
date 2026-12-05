@@ -52,6 +52,106 @@ _SOURCE_LABEL_ONLY = re.compile(
     r"(?:số (?:đoạn|nguồn)(?: có căn cứ)?|nguồn tham chiếu|sources?)\s*:\s*[\d,;\s\[\].]+",
     re.IGNORECASE,
 )
+_DANGLING_FRAGMENT_RE = re.compile(
+    r"\b(?:ngưỡng\s+này|mức\s+này|điều\s+này|trường\s+hợp\s+này|quy\s+định\s+này)\b",
+    re.IGNORECASE,
+)
+
+# Deterministic Question↔Answer domain-mismatch guards (catch 100%-faithful but 100%-off-topic answers
+# such as citing criminal/disciplinary expulsion rules for a surgery/medical-leave question).
+_ANS_DISCIPLINE_RE = re.compile(
+    r"\b(?:hinh phat tu|vi pham(?: quy dinh)? phap luat|tai pham hanh vi vi pham|"
+    r"hinh thuc ky luat|tu kiem diem|de xuat hinh thuc ky luat)\b"
+)
+_Q_DISCIPLINE_OK_RE = re.compile(
+    r"\b(?:ky luat|vi pham|hinh phat|phap luat|canh cao|khien trach|dinh chi|"
+    r"buoc thoi hoc|duoi hoc|ha bang|ha bac|giam(?: di)? mot muc|dao van|gian lan|liem chinh)\b"
+)
+_ANS_ADMISSION_RE = re.compile(
+    r"\b(?:thi sinh trung tuyen|bao luu ket qua trung tuyen|giay bao trung tuyen|xet tuyen ket hop)\b"
+)
+_Q_ADMISSION_OK_RE = re.compile(
+    r"\b(?:tuyen sinh|trung tuyen|thi sinh|nhap hoc|xet tuyen|xet ket hop|"
+    r"hsa|apt|tsa|sat|act|chi tieu|tan sinh vien|dau vao|715)\b"
+)
+_ANS_INTEGRITY_RE = re.compile(
+    r"\b(?:liem chinh hoc thuat|ban thao bai bao|nguy tao|xuyen tac|dao van)\b"
+)
+_Q_INTEGRITY_OK_RE = re.compile(
+    r"\b(?:liem chinh|dao van|turnitin|trung lap|bia dat|gian lan|nguy tao|"
+    r"nghien cuu khoa hoc|nckh|bai bao|tap chi|1786)\b"
+)
+
+
+# Known colloquial <-> official NEU synonym bridges so calibrated relevance never rejects valid paraphrases.
+_SYNONYM_BRIDGES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        ("phau thuat", "mo ", "sot", "benh", "om", "tai nan", "xe tong", "dam xe", "gay chan", "gay tay", "suc khoe", "nhap vien", "nam vien", "co bau", "mang thai", "de con", "sinh con", "khong den truong", "khong di hoc", "khong len lop"),
+        ("nghi hoc tam thoi", "bao luu", "thai san", "bi om", "tai nan", "hoan thi", "thi bu", "vang mat"),
+    ),
+    (
+        ("turnitin", "dao van", "trung lap", "sao chep"),
+        ("trung lap", "25%", "liem chinh", "dao van", "turnitin"),
+    ),
+    (
+        ("ha bang", "ha bac"),
+        ("giam di mot muc", "giam mot muc", "5%", "canh cao", "xep loai tot nghiep"),
+    ),
+    (
+        ("giua ky", "giua ki", "qua trinh", "chuyen can", "cam thi", "du thi", "di thi"),
+        ("chuyen can", "du thi", "5 diem", "de cuong chi tiet", "qua trinh"),
+    ),
+)
+
+
+def check_answer_relevance(
+    question: str,
+    answer: str,
+    *,
+    reranker=None,
+    min_ce_score: float = 0.05,
+) -> tuple[bool, float, str]:
+    """Check whether `answer` actually addresses `question` (prevents faithful-but-off-topic replies).
+
+    Combines:
+    1. High-precision domain-conflict rules (always active, 0 ms) — catches disciplinary/criminal,
+       admission, or research-integrity hijacks immediately.
+    2. Calibrated Cross-Encoder relevance check (~40 ms when ML reranker is active) — rejects
+       zero-overlap answers with low semantic relevance (`ce < min_ce_score`) while respecting
+       colloquial-to-formal NEU synonym bridges so genuine answers are never false-rejected.
+    """
+    from quycheneu.decision.text import normalize_student_query
+    from quycheneu.storage.db import content_tokens_ascii, strip_accents
+
+    norm_q = normalize_student_query(question or "")
+    q_asc = strip_accents(norm_q).lower()
+    a_asc = strip_accents(answer or "").lower()
+    if not q_asc.strip() or not a_asc.strip():
+        return True, 1.0, "relevance skipped"
+
+    if _ANS_DISCIPLINE_RE.search(a_asc) and not _Q_DISCIPLINE_OK_RE.search(q_asc):
+        return False, 0.0, "off-topic: disciplinary/legal sanction rule does not match question"
+    if _ANS_ADMISSION_RE.search(a_asc) and not _Q_ADMISSION_OK_RE.search(q_asc):
+        return False, 0.0, "off-topic: admission rule does not match question"
+    if _ANS_INTEGRITY_RE.search(a_asc) and not _Q_INTEGRITY_OK_RE.search(q_asc):
+        return False, 0.0, "off-topic: academic integrity rule does not match question"
+
+    has_bridge = any(
+        any(qk in q_asc for qk in q_cues) and any(ak in a_asc for ak in a_cues)
+        for q_cues, a_cues in _SYNONYM_BRIDGES
+    )
+    if reranker is not None and getattr(reranker, "is_available", lambda: False)():
+        rel_score = reranker.score_pair(norm_q, answer[:600])
+        if rel_score is not None:
+            q_toks = set(content_tokens_ascii(norm_q))
+            a_toks = set(content_tokens_ascii(answer))
+            shared = len(q_toks & a_toks)
+            if not has_bridge and shared == 0 and rel_score < min_ce_score:
+                return False, float(rel_score), f"off-topic: low answer relevance (ce={rel_score:.3f} < {min_ce_score:.2f}, shared=0)"
+            if not has_bridge and rel_score < 0.002 and shared <= 1:
+                return False, float(rel_score), f"off-topic: very low answer relevance (ce={rel_score:.4f})"
+            return True, float(rel_score), f"relevant (ce={rel_score:.2f})"
+    return True, 1.0, "relevant"
 
 
 def is_abstention_text(text: str) -> bool:
@@ -117,7 +217,8 @@ class GroundingResult:
 
 
 def ground_answer(answer: str, chunks: list[Chunk], grounder: Grounder, *, policy: str = "trim",
-                  threshold: float = 0.5) -> GroundingResult:
+                  threshold: float = 0.5, question: str | None = None,
+                  reranker=None, relevance_threshold: float = 0.05) -> GroundingResult:
     """G2: check every sentence of the answer against the retrieved chunks.
 
     policy="trim"      keep supported sentences, drop the rest; fail only if nothing is supported
@@ -136,7 +237,9 @@ def ground_answer(answer: str, chunks: list[Chunk], grounder: Grounder, *, polic
     if not checkable:
         return GroundingResult(answer, GuardVerdict("grounding", False, 0.0, "empty answer"), 0, 0)
     evidence = [c.text for c in chunks]
-    decisions = grounder.check([claims[i] for i in checkable], evidence)
+    check_claims = [claims[i] for i in checkable]
+    sigs = grounder.signals(check_claims, evidence)
+    decisions = [grounder.decide(s) for s in sigs]
     unverified_email: set[int] = set()
     claim_emails = [email_addresses(claim) for claim in claims]
     if any(claim_emails):
@@ -148,7 +251,7 @@ def ground_answer(answer: str, chunks: list[Chunk], grounder: Grounder, *, polic
         if _DOC_OMISSION.search(claim) or _SOURCE_LABEL_ONLY.fullmatch(claim)
     }
     if policy != "trim":
-        unverified.update(i for i in checkable if not compatible_constraints(claims[i], evidence))
+        unverified.update(i for i, s in zip(checkable, sigs) if not s.get("constraints", True))
     supported = {
         i
         for i, d in zip(checkable, decisions)
@@ -160,6 +263,15 @@ def ground_answer(answer: str, chunks: list[Chunk], grounder: Grounder, *, polic
     if policy == "abstain" or (policy == "adaptive" and whole_answer_supported):
         if unverified_email:
             detail += "; email not found in sources"
+        if whole_answer_supported and question:
+            rel_ok, rel_score, rel_detail = check_answer_relevance(
+                question, answer, reranker=reranker, min_ce_score=relevance_threshold
+            )
+            if not rel_ok:
+                return GroundingResult(
+                    "", GuardVerdict("grounding", False, rel_score, f"{detail}; {rel_detail}"),
+                    0, len(checkable),
+                )
         return GroundingResult(answer, GuardVerdict("grounding", whole_answer_supported, score, detail),
                                len(checkable) if whole_answer_supported else 0, len(checkable))
     # Reject severely hallucinated multi-sentence answers (e.g. 1/4 = 25% or 1/3 = 33% supported)
@@ -170,9 +282,27 @@ def ground_answer(answer: str, chunks: list[Chunk], grounder: Grounder, *, polic
     kept = [s for i, s in enumerate(sentences)
             if i in supported or (supported and i in limitations and i not in unverified
                                   and claims[i].casefold() != IDK.casefold())]
+    if (
+        len(kept) == 1
+        and len(supported) < len(checkable)
+        and not re.search(r"\d", kept[0])
+        and _DANGLING_FRAGMENT_RE.search(kept[0])
+    ):
+        detail += "; dropped dangling back-reference fragment"
+        return GroundingResult("", GuardVerdict("grounding", False, score, detail), 0, len(checkable))
+    kept_text = " ".join(kept)
+    if supported and question and kept_text:
+        rel_ok, rel_score, rel_detail = check_answer_relevance(
+            question, kept_text, reranker=reranker, min_ce_score=relevance_threshold
+        )
+        if not rel_ok:
+            return GroundingResult(
+                "", GuardVerdict("grounding", False, rel_score, f"{detail}; {rel_detail}"),
+                0, len(checkable),
+            )
     if len(supported) < len(checkable):
         detail += f"; dropped {len(checkable) - len(supported)} unsupported"
-    return GroundingResult(" ".join(kept), GuardVerdict("grounding", bool(supported), score, detail),
+    return GroundingResult(kept_text, GuardVerdict("grounding", bool(supported), score, detail),
                            len(supported), len(checkable))
 
 

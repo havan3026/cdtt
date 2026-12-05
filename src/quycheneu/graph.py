@@ -110,97 +110,130 @@ class KnowledgeGraph:
     def __init__(self, db: Database):
         self.db = db
         self.conn = db.conn
-        self.conn.executescript(SCHEMA)
+        if not getattr(db, "_kg_schema_ready", False):
+            with db._write_lock:
+                if not getattr(db, "_kg_schema_ready", False):
+                    self.conn.executescript(SCHEMA)
+                    db._kg_schema_ready = True
 
     # ---- build -------------------------------------------------------------------------------
-    def _entity(self, type_: str, name: str) -> int:
-        self.conn.execute("INSERT OR IGNORE INTO entities (type, name) VALUES (?, ?)", (type_, name))
-        return self.conn.execute("SELECT id FROM entities WHERE type = ? AND name = ?", (type_, name)).fetchone()[0]
+    def _entity(self, type_: str, name: str, cache: dict[tuple[str, str], int] | None = None) -> int:
+        key = (type_, name)
+        if cache is not None and key in cache:
+            return cache[key]
+        cur = self.conn.execute("INSERT OR IGNORE INTO entities (type, name) VALUES (?, ?)", (type_, name))
+        if cur.lastrowid and cur.rowcount == 1:
+            eid = int(cur.lastrowid)
+        else:
+            eid = int(
+                self.conn.execute("SELECT id FROM entities WHERE type = ? AND name = ?", (type_, name)).fetchone()[0]
+            )
+        if cache is not None:
+            cache[key] = eid
+        return eid
 
-    def _edge(self, src: int, rel: str, dst: int, doc: str, page: int) -> None:
+    def _edge(self, src: int, rel: str, dst: int, doc: str, page: int,
+              pending: set[tuple[int, str, int, str, int]] | None = None) -> None:
+        if pending is not None:
+            pending.add((src, rel, dst, doc, page))
+            return
         self.conn.execute("INSERT OR IGNORE INTO edges (src, rel, dst, doc_title, page) VALUES (?, ?, ?, ?, ?)",
                           (src, rel, dst, doc, page))
 
     def rebuild(self) -> dict[str, int]:
         """Recompute the whole graph from active global documents, chunks and facts. Returns entity counts per type."""
-        self.conn.execute("DELETE FROM edges")
-        self.conn.execute("DELETE FROM entities")
+        with self.db._write_lock:
+            self.conn = self.db.conn
+            self.conn.execute("DELETE FROM edges")
+            self.conn.execute("DELETE FROM entities")
 
-        # 1. Cạnh phiên bản văn bản quy chế NEU: Regulation, Cohort, và quan hệ sửa đổi/thay thế
-        doc_reg_map: dict[str, int] = {}
-        doc_rows = self.conn.execute(
-            "SELECT title, doc_number, cohort_from, cohort_to, relation_type, related_doc "
-            "FROM documents WHERE active = 1 AND session_id IS NULL ORDER BY id"
-        ).fetchall()
-        for d in doc_rows:
-            doc_ent = self._entity("Document", d["title"])
-            doc_num = (d["doc_number"] or "").strip()
-            if doc_num:
-                reg_ent = self._entity("Regulation", doc_num)
-                doc_reg_map[d["title"]] = reg_ent
-                self._edge(doc_ent, "is_version_of", reg_ent, d["title"], 1)
-                c_from, c_to = d["cohort_from"], d["cohort_to"]
-                if c_from is not None or c_to is not None:
-                    if c_from and c_to and c_to < 90:
-                        c_label = f"K{c_from}" if c_from == c_to else f"K{c_from}–K{c_to}"
-                    elif c_from:
-                        c_label = f"Từ K{c_from} trở đi"
-                    else:
-                        c_label = f"Đến K{c_to}"
-                    self._edge(reg_ent, "applies_to", self._entity("Cohort", c_label), d["title"], 1)
-                rel_type = (d["relation_type"] or "").strip()
-                related = (d["related_doc"] or "").strip()
-                if rel_type and related:
-                    for part in related.split(","):
-                        target_name = re.sub(r"\s*\([^)]*\)", "", part).strip()
-                        if target_name:
-                            self._edge(reg_ent, rel_type, self._entity("Regulation", target_name), d["title"], 1)
+            ecache: dict[tuple[str, str], int] = {}
+            pending_edges: set[tuple[int, str, int, str, int]] = set()
 
-        # 2. Cạnh cấu trúc thư viện, khái niệm Học vụ NEU & kỹ năng từ các đoạn văn bản
-        rows = self.conn.execute(
-            "SELECT c.page, c.text, c.topic, d.title, d.course, d.semester, d.doc_type FROM chunks c "
-            "JOIN documents d ON d.id = c.doc_id "
-            "WHERE d.active = 1 AND d.session_id IS NULL ORDER BY c.id").fetchall()
-        for r in rows:
-            doc = self._entity("Document", r["title"])
-            course = self._entity("Course", r["course"]) if r["course"] else None
-            if course:
-                self._edge(course, "has_document", doc, r["title"], r["page"])
-            if r["semester"] is not None:
-                sem = self._entity("Semester", f"Semester {r['semester']}")
-                self._edge(sem, "has_course" if course else "has_document", course or doc, r["title"], r["page"])
-            if r["topic"]:
-                topic = self._entity("Topic", r["topic"])
-                self._edge(doc, "covers", topic, r["title"], r["page"])
+            # 1. Cạnh phiên bản văn bản quy chế NEU: Regulation, Cohort, và quan hệ sửa đổi/thay thế
+            doc_reg_map: dict[str, int] = {}
+            doc_rows = self.conn.execute(
+                "SELECT title, doc_number, cohort_from, cohort_to, relation_type, related_doc "
+                "FROM documents WHERE active = 1 AND session_id IS NULL ORDER BY id"
+            ).fetchall()
+            for d in doc_rows:
+                doc_ent = self._entity("Document", d["title"], ecache)
+                doc_num = (d["doc_number"] or "").strip()
+                if doc_num:
+                    reg_ent = self._entity("Regulation", doc_num, ecache)
+                    doc_reg_map[d["title"]] = reg_ent
+                    self._edge(doc_ent, "is_version_of", reg_ent, d["title"], 1, pending_edges)
+                    c_from, c_to = d["cohort_from"], d["cohort_to"]
+                    if c_from is not None or c_to is not None:
+                        if c_from and c_to and c_to < 90:
+                            c_label = f"K{c_from}" if c_from == c_to else f"K{c_from}–K{c_to}"
+                        elif c_from:
+                            c_label = f"Từ K{c_from} trở đi"
+                        else:
+                            c_label = f"Đến K{c_to}"
+                        self._edge(reg_ent, "applies_to", self._entity("Cohort", c_label, ecache),
+                                   d["title"], 1, pending_edges)
+                    rel_type = (d["relation_type"] or "").strip()
+                    related = (d["related_doc"] or "").strip()
+                    if rel_type and related:
+                        for part in related.split(","):
+                            target_name = re.sub(r"\s*\([^)]*\)", "", part).strip()
+                            if target_name:
+                                self._edge(reg_ent, rel_type, self._entity("Regulation", target_name, ecache),
+                                           d["title"], 1, pending_edges)
+
+            # 2. Cạnh cấu trúc thư viện, khái niệm Học vụ NEU & kỹ năng từ các đoạn văn bản
+            rows = self.conn.execute(
+                "SELECT c.page, c.text, c.topic, d.title, d.course, d.semester, d.doc_type FROM chunks c "
+                "JOIN documents d ON d.id = c.doc_id "
+                "WHERE d.active = 1 AND d.session_id IS NULL ORDER BY c.id").fetchall()
+            for r in rows:
+                doc = self._entity("Document", r["title"], ecache)
+                course = self._entity("Course", r["course"], ecache) if r["course"] else None
                 if course:
-                    self._edge(course, "covers", topic, r["title"], r["page"])
-            chunk_blob = f"{r['topic'] or ''}\n{r['text']}"
-            reg_owner = doc_reg_map.get(r["title"], doc)
-            for concept in find_concepts(chunk_blob):
-                self._edge(reg_owner, "regulates", self._entity("Concept", concept), r["title"], r["page"])
-            skills = find_skills(chunk_blob)
-            if not skills:
-                continue
-            if r["doc_type"] == "project" and r["topic"]:
-                owner, rel = self._entity("Project", r["topic"]), "uses"
-            elif r["doc_type"] == "certificate" and r["topic"]:
-                owner, rel = self._entity("Certification", r["topic"]), "proves"
-            elif course:
-                owner, rel = course, "teaches"
-            else:
-                owner, rel = doc, "mentions"
-            for s in skills:
-                self._edge(owner, rel, self._entity("Skill", s), r["title"], r["page"])
-        courses = {r["name"]: r["id"] for r in self.conn.execute("SELECT id, name FROM entities WHERE type='Course'")}
-        for f in self.db.all_facts():
-            if "exam" not in f.attribute.lower():
-                continue
-            exam = self._entity("Exam", f.attribute)
-            for name, cid in courses.items():
-                if re.search(rf"\b{re.escape(name)}\b", f.attribute, re.IGNORECASE):
-                    self._edge(exam, "for", cid, f.doc_title, f.page)
-        self.conn.commit()
-        return self.counts()
+                    self._edge(course, "has_document", doc, r["title"], r["page"], pending_edges)
+                if r["semester"] is not None:
+                    sem = self._entity("Semester", f"Semester {r['semester']}", ecache)
+                    self._edge(sem, "has_course" if course else "has_document", course or doc,
+                               r["title"], r["page"], pending_edges)
+                if r["topic"]:
+                    topic = self._entity("Topic", r["topic"], ecache)
+                    self._edge(doc, "covers", topic, r["title"], r["page"], pending_edges)
+                    if course:
+                        self._edge(course, "covers", topic, r["title"], r["page"], pending_edges)
+                chunk_blob = f"{r['topic'] or ''}\n{r['text']}"
+                reg_owner = doc_reg_map.get(r["title"], doc)
+                for concept in find_concepts(chunk_blob):
+                    self._edge(reg_owner, "regulates", self._entity("Concept", concept, ecache),
+                               r["title"], r["page"], pending_edges)
+                skills = find_skills(chunk_blob)
+                if not skills:
+                    continue
+                if r["doc_type"] == "project" and r["topic"]:
+                    owner, rel = self._entity("Project", r["topic"], ecache), "uses"
+                elif r["doc_type"] == "certificate" and r["topic"]:
+                    owner, rel = self._entity("Certification", r["topic"], ecache), "proves"
+                elif course:
+                    owner, rel = course, "teaches"
+                else:
+                    owner, rel = doc, "mentions"
+                for s in skills:
+                    self._edge(owner, rel, self._entity("Skill", s, ecache), r["title"], r["page"], pending_edges)
+            courses = {name: eid for (tp, name), eid in ecache.items() if tp == "Course"}
+            for f in self.db.all_facts():
+                if "exam" not in f.attribute.lower():
+                    continue
+                exam = self._entity("Exam", f.attribute, ecache)
+                for name, cid in courses.items():
+                    if re.search(rf"\b{re.escape(name)}\b", f.attribute, re.IGNORECASE):
+                        self._edge(exam, "for", cid, f.doc_title, f.page, pending_edges)
+            if pending_edges:
+                self.conn.executemany(
+                    "INSERT OR IGNORE INTO edges (src, rel, dst, doc_title, page) VALUES (?, ?, ?, ?, ?)",
+                    list(pending_edges),
+                )
+            self.conn.commit()
+            return self.counts()
 
     # ---- read --------------------------------------------------------------------------------
     def counts(self) -> dict[str, int]:

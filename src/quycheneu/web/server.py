@@ -9,6 +9,9 @@ Provides two strictly separated areas:
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
+import contextlib
 import csv
 import datetime as dt
 import hashlib
@@ -16,7 +19,6 @@ import hmac
 import io
 import json
 import os
-import queue
 import re
 import secrets
 import shutil
@@ -25,11 +27,13 @@ import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 from fastapi import Cookie, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -259,14 +263,20 @@ _STAGE_LABELS: dict[str, str] = {
 class PortalRuntime:
     """Thread-safe holder around the live `App`, TTL admin tokens, rate limiters, and session cleanup.
 
-    IMPORTANT: `self.lock` is ONLY held briefly for pointer swaps, reload(), and token/config mutations —
-    NEVER held across LLM network calls or concurrent chat requests (SQLite WAL handles concurrent reads).
+    IMPORTANT:
+    - `self.lock` is ONLY held briefly for pointer swaps, ref-counting, and token mutations —
+      NEVER held across LLM network calls, file uploads, reindexing, or concurrent chat requests.
+    - `self.admin_write_lock` serializes destructive admin mutations (upload/reindex/metadata) without
+      blocking student read/chat requests.
+    - `use_app()` ref-counts active requests so `reload()` closes retired SQLite pools only after
+      all in-flight requests on the old `App` finish.
     """
 
-    def __init__(self, *, demo: bool = True, data_dir: Path | None = None):
+    def __init__(self, *, demo: bool = True, data_dir: Path | None = None, defer_init: bool = False):
         self.demo = demo
         self.override_data_dir = data_dir
         self.lock = threading.RLock()
+        self.admin_write_lock = threading.RLock()
         self.token_ttl_s: float = max(60.0, float(os.environ.get("QUYCHENEU_ADMIN_TOKEN_TTL_HOURS", "12")) * 3600.0)
         self.session_ttl_hours: float = max(0.01, float(os.environ.get("QUYCHENEU_SESSION_TTL_HOURS", "12")))
         self.admin_tokens: dict[str, float] = {}  # token -> expires_at (unix epoch)
@@ -285,21 +295,29 @@ class PortalRuntime:
             "backend": None,
             "last_error": None,
         }
+        max_workers = max(2, int(os.environ.get("QUYCHENEU_STREAM_WORKERS", "16")))
+        self.stream_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="quycheneu-sse"
+        )
         self._app: App | None = None
+        self._app_refs: dict[int, tuple[App, int]] = {}
+        self._retired_apps: set[int] = set()
         self._stop_cleanup = threading.Event()
-        self._init_app()
+        if not defer_init:
+            self._init_app()
         self._start_cleanup_thread()
 
     def _build_settings(self) -> Settings:
         load_dotenv()
+        kwargs: dict[str, Any] = {}
         if self.override_data_dir is not None:
-            os.environ["QUYCHENEU_DATA_DIR"] = str(self.override_data_dir)
+            kwargs["data_dir"] = Path(self.override_data_dir)
             if not os.environ.get("QUYCHENEU_PASSPHRASE"):
-                os.environ["QUYCHENEU_PASSPHRASE"] = DEMO_PASSPHRASE
+                kwargs["passphrase"] = DEMO_PASSPHRASE
         elif self.demo:
-            os.environ["QUYCHENEU_DATA_DIR"] = str(DEMO_DIR)
-            os.environ["QUYCHENEU_PASSPHRASE"] = DEMO_PASSPHRASE
-        s = Settings()
+            kwargs["data_dir"] = DEMO_DIR
+            kwargs["passphrase"] = DEMO_PASSPHRASE
+        s = Settings(**kwargs)
         # Automatically fall back to offline extractive if Ollama is unreachable or Cloud API key is missing
         if s.llm_backend == "ollama":
             ok, _ = ollama_status(s.llm_model, s.ollama_url, timeout=1.5)
@@ -310,27 +328,112 @@ class PortalRuntime:
         return s
 
     def _init_app(self) -> None:
+        # Build and populate the new App outside `self.lock` so in-flight student requests don't stall on reload.
+        s = self._build_settings()
+        new_app = build_app(s)
+        if not new_app.db.list_documents() and self.demo and DEMO_DOCS_DIR.exists():
+            load_manifest(DEMO_DOCS_DIR, new_app)
+        to_close: App | None = None
         with self.lock:
             old_app = self._app
-            s = self._build_settings()
-            app = build_app(s)
-            if not app.db.list_documents() and self.demo and DEMO_DOCS_DIR.exists():
-                load_manifest(DEMO_DOCS_DIR, app)
-            self._app = app
+            self._app = new_app
+            self._app_refs[id(new_app)] = (new_app, 0)
             if old_app is not None:
-                old_app.db.close()
+                old_id = id(old_app)
+                _, active_refs = self._app_refs.get(old_id, (old_app, 0))
+                if active_refs <= 0:
+                    self._app_refs.pop(old_id, None)
+                    self._retired_apps.discard(old_id)
+                    to_close = old_app
+                else:
+                    self._retired_apps.add(old_id)
+        if to_close is not None:
+            to_close.db.close()
+        self._warm_ml_async(new_app)
+
+    def _warm_ml_async(self, app: App) -> None:
+        """Pre-load cached embedding & reranker weights on a background thread so the first query is fast."""
+        if not (app.db._should_use_vectors() or app.db._should_use_reranker()):
+            return
+        if os.environ.get("QUYCHENEU_SKIP_ML_WARMUP", "").strip().lower() in ("1", "true", "yes"):
+            return
+
+        def _warm() -> None:
+            try:
+                if app.db._should_use_vectors():
+                    app.db.vector_index._load_matrix()
+                    app.db.vector_index._embed(["warmup"], is_query=True)
+                if app.db._should_use_reranker():
+                    app.db.reranker.score_pair("warmup", "warmup")
+            except Exception:
+                pass
+
+        threading.Thread(target=_warm, daemon=True, name="quycheneu-ml-warmup").start()
 
     def reload(self) -> None:
         self._init_app()
 
-    def get_app(self) -> App:
+    def ensure_initialized(self) -> App:
+        with self.lock:
+            if self._app is not None:
+                return self._app
+        self._init_app()
         with self.lock:
             assert self._app is not None
             return self._app
 
+    def get_app(self) -> App:
+        return self.ensure_initialized()
+
+    @contextlib.contextmanager
+    def use_app(self) -> Iterator[App]:
+        """Acquire a ref-counted handle to the active `App`; guarantees `reload()` won't close DB mid-request."""
+        app = self.ensure_initialized()
+        app_id = id(app)
+        with self.lock:
+            # Re-read the active app under lock so we register a live ref atomically.
+            assert self._app is not None
+            app = self._app
+            app_id = id(app)
+            cur_app, refs = self._app_refs.get(app_id, (app, 0))
+            self._app_refs[app_id] = (cur_app, refs + 1)
+        try:
+            yield app
+        finally:
+            to_close: App | None = None
+            with self.lock:
+                entry = self._app_refs.get(app_id)
+                if entry is not None:
+                    cur_app, refs = entry
+                    next_refs = max(0, refs - 1)
+                    if next_refs == 0 and app_id in self._retired_apps:
+                        self._app_refs.pop(app_id, None)
+                        self._retired_apps.discard(app_id)
+                        to_close = cur_app
+                    else:
+                        self._app_refs[app_id] = (cur_app, next_refs)
+            if to_close is not None:
+                to_close.db.close()
+
     @property
     def app(self) -> App:
         return self.get_app()
+
+    def shutdown(self) -> None:
+        self._stop_cleanup.set()
+        self.stream_pool.shutdown(wait=False, cancel_futures=True)
+        with self.lock:
+            apps = [a for a, _ in self._app_refs.values()]
+            if self._app is not None and all(a is not self._app for a in apps):
+                apps.append(self._app)
+            self._app_refs.clear()
+            self._retired_apps.clear()
+            self._app = None
+        for a in apps:
+            try:
+                a.db.close()
+            except Exception:
+                pass
 
     def issue_admin_token(self, ttl_s: float | None = None) -> str:
         tok = secrets.token_urlsafe(32)
@@ -364,21 +467,28 @@ class PortalRuntime:
         with self.lock:
             self.admin_tokens.pop(token, None)
 
-    def cleanup_orphaned_sessions(self, max_idle_hours: float | None = None) -> dict[str, Any]:
+    def cleanup_orphaned_sessions(self, max_idle_hours: float | None = None, *,
+                                  prune_records: bool = False) -> dict[str, Any]:
         ttl_h = self.session_ttl_hours if max_idle_hours is None else max_idle_hours
-        app = self.get_app()
-        stale_sids = app.db.stale_personal_sessions(ttl_h)
-        cleaned_docs = 0
-        for sid in stale_sids:
-            cleaned_docs += app.orchestrator.end_session(sid)
-        if stale_sids:
-            app.db.audit(
-                "orphan_session_cleanup",
-                f"purged {len(stale_sids)} idle session(s) / {cleaned_docs} personal doc(s) (ttl={ttl_h:.2f}h)",
-            )
+        with self.use_app() as app:
+            stale_sids = app.db.stale_personal_sessions(ttl_h)
+            cleaned_docs = 0
+            for sid in stale_sids:
+                cleaned_docs += app.orchestrator.end_session(sid)
+            pruned_mem = app.orchestrator.prune_idle_sessions(max_idle_hours=ttl_h)
+            if stale_sids:
+                app.db.audit(
+                    "orphan_session_cleanup",
+                    f"purged {len(stale_sids)} idle session(s) / {cleaned_docs} personal doc(s) (ttl={ttl_h:.2f}h)",
+                )
+            if prune_records:
+                max_traces = int(os.environ.get("QUYCHENEU_MAX_TRACES", "5000"))
+                max_audit = int(os.environ.get("QUYCHENEU_MAX_AUDIT", "10000"))
+                app.db.prune_old_records(max_traces=max_traces, max_audit=max_audit)
         return {
             "cleaned_sessions": len(stale_sids),
             "cleaned_docs": cleaned_docs,
+            "pruned_memory_sessions": pruned_mem,
             "session_ids": stale_sids,
             "ttl_hours": ttl_h,
         }
@@ -389,7 +499,8 @@ class PortalRuntime:
         def _loop() -> None:
             while not self._stop_cleanup.wait(interval_s):
                 try:
-                    self.cleanup_orphaned_sessions()
+                    if self._app is not None:
+                        self.cleanup_orphaned_sessions(prune_records=True)
                 except Exception:
                     pass
 
@@ -410,10 +521,19 @@ def _safe_filename(name: str) -> str:
     return cleaned
 
 
-def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
-    runtime = PortalRuntime(demo=demo, data_dir=data_dir)
+def create_app(*, demo: bool = True, data_dir: Path | None = None, defer_init: bool = False) -> FastAPI:
+    runtime = PortalRuntime(demo=demo, data_dir=data_dir, defer_init=defer_init)
 
-    api = FastAPI(title="Học vụ NEU Portal", version="1.0.0")
+    @contextlib.asynccontextmanager
+    async def _lifespan(_api: FastAPI):
+        if defer_init:
+            await run_in_threadpool(runtime.ensure_initialized)
+        try:
+            yield
+        finally:
+            runtime.shutdown()
+
+    api = FastAPI(title="Học vụ NEU Portal", version="1.0.0", lifespan=_lifespan)
     api.state.runtime = runtime
 
     if STATIC_DIR.exists():
@@ -457,12 +577,12 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
     # ---- Public / Student Endpoints ------------------------------------------------------------
     @api.get("/api/public/info")
     def public_info() -> dict[str, Any]:
-        app = runtime.get_app()
-        docs = app.db.list_documents()
-        pages = app.db.conn.execute("SELECT COUNT(DISTINCT page) FROM chunks").fetchone()[0]
-        cfg = Settings()
-        active_backend = app.settings.llm_backend
-        active_model = getattr(app.orchestrator.reasoner, "model", cfg.llm_model)
+        with runtime.use_app() as app:
+            docs = app.db.list_documents()
+            pages = app.db.conn.execute("SELECT COUNT(DISTINCT page) FROM chunks").fetchone()[0]
+            cfg = Settings()
+            active_backend = app.settings.llm_backend
+            active_model = getattr(app.orchestrator.reasoner, "model", cfg.llm_model)
         if active_backend in ("gemini", "groq"):
             ok_ollama, ollama_msg = True, f"Cloud Free API ({active_backend}: {active_model})"
         elif cfg.llm_backend == "extractive":
@@ -489,8 +609,8 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
             if USER_GUIDE_PATH.exists()
             else "# Hướng dẫn sử dụng\nChưa có nội dung hướng dẫn."
         )
-        app = runtime.get_app()
-        docs = app.db.list_documents()
+        with runtime.use_app() as app:
+            docs = app.db.list_documents()
         status_counts: dict[str, int] = {}
         for d in docs:
             st = d["validity_status"] or "active"
@@ -597,16 +717,16 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
         q = payload.question.strip()
         if not q:
             raise HTTPException(status_code=400, detail="Câu hỏi không được để trống.")
-        # Lock-free execution: snapshot `app` briefly, NEVER hold runtime.lock during LLM calls!
-        app = runtime.get_app()
-        try:
-            ans = app.orchestrator.handle(q, session_id=payload.session_id)
-        except LLMUnavailableError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        return _build_chat_response(app, ans, payload.session_id)
+        # Lock-free ref-counted execution: NEVER hold runtime.lock during LLM calls!
+        with runtime.use_app() as app:
+            try:
+                ans = app.orchestrator.handle(q, session_id=payload.session_id)
+            except LLMUnavailableError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            return _build_chat_response(app, ans, payload.session_id)
 
     @api.post("/api/chat/stream")
-    def student_chat_stream(payload: ChatRequest, request: Request) -> StreamingResponse:
+    async def student_chat_stream(payload: ChatRequest, request: Request) -> StreamingResponse:
         ok_rl, retry_s = runtime.chat_limiter.allow(_client_ip(request))
         if not ok_rl:
             raise HTTPException(
@@ -617,44 +737,67 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
         if not q:
             raise HTTPException(status_code=400, detail="Câu hỏi không được để trống.")
 
-        app = runtime.get_app()
-        ev_queue: queue.Queue[tuple[str, Any] | None] = queue.Queue()
+        loop = asyncio.get_running_loop()
+        ev_queue: asyncio.Queue[tuple[str, Any] | None] = asyncio.Queue()
+        cancelled = threading.Event()
+
+        def _push(item: tuple[str, Any] | None) -> None:
+            if cancelled.is_set() and item is not None:
+                return
+            try:
+                loop.call_soon_threadsafe(ev_queue.put_nowait, item)
+            except RuntimeError:
+                pass
 
         def _on_event(phase: str, name: str, detail: str) -> None:
-            if phase == "start":
+            if phase == "start" and not cancelled.is_set():
                 label = _STAGE_LABELS.get(name)
                 if label:
-                    ev_queue.put(("status", {"stage": name, "message": label}))
+                    _push(("status", {"stage": name, "message": label}))
 
         def _on_token(delta: str) -> None:
-            if delta:
-                ev_queue.put(("token", {"delta": delta}))
+            if delta and not cancelled.is_set():
+                _push(("token", {"delta": delta}))
 
         def _worker() -> None:
             try:
-                ans = app.orchestrator.handle(
-                    q,
-                    session_id=payload.session_id,
-                    on_event=_on_event,
-                    on_token=_on_token,
-                )
-                ev_queue.put(("done", _build_chat_response(app, ans, payload.session_id)))
+                with runtime.use_app() as app:
+                    ans = app.orchestrator.handle(
+                        q,
+                        session_id=payload.session_id,
+                        on_event=_on_event,
+                        on_token=_on_token,
+                    )
+                    if not cancelled.is_set():
+                        _push(("done", _build_chat_response(app, ans, payload.session_id)))
             except LLMUnavailableError as exc:
-                ev_queue.put(("error", {"detail": str(exc)}))
+                _push(("error", {"detail": str(exc)}))
             except Exception as exc:
-                ev_queue.put(("error", {"detail": f"Lỗi xử lý câu hỏi: {exc}"}))
+                _push(("error", {"detail": f"Lỗi xử lý câu hỏi: {exc}"}))
             finally:
-                ev_queue.put(None)
+                _push(None)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        runtime.stream_pool.submit(_worker)
 
-        def _sse_gen():
-            while True:
-                item = ev_queue.get()
-                if item is None:
-                    break
-                ev_type, data = item
-                yield f"event: {ev_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+        async def _sse_gen():
+            try:
+                while True:
+                    try:
+                        item = await asyncio.wait_for(ev_queue.get(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        if await request.is_disconnected():
+                            cancelled.set()
+                            break
+                        continue
+                    if item is None:
+                        break
+                    ev_type, data = item
+                    yield f"event: {ev_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            finally:
+                cancelled.set()
 
         return StreamingResponse(
             _sse_gen(),
@@ -670,24 +813,25 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
     def student_feedback(payload: FeedbackRequest) -> dict[str, Any]:
         if payload.rating not in (-1, 1):
             raise HTTPException(status_code=400, detail="Giá trị đánh giá phải là 1 (👍) hoặc -1 (👎).")
-        app = runtime.get_app()
-        tr = app.db.get_trace(payload.trace_id)
-        q_txt = tr["question"] if tr is not None else ""
-        a_txt = (tr["answer"] if tr is not None and "answer" in tr.keys() else "") or ""
-        fb_id = app.db.add_feedback(
-            payload.trace_id,
-            payload.rating,
-            comment=payload.comment,
-            session_id=payload.session_id,
-            question=q_txt,
-            answer=a_txt,
-        )
-        app.db.audit(
-            "feedback",
-            f"trace={payload.trace_id[:12]} rating={'+1' if payload.rating > 0 else '-1'}"
-            + (f" comment={payload.comment[:60]!r}" if payload.comment.strip() else ""),
-        )
-        return {"ok": True, "id": fb_id, "summary": app.db.feedback_summary()}
+        with runtime.use_app() as app:
+            tr = app.db.get_trace(payload.trace_id)
+            q_txt = tr["question"] if tr is not None else ""
+            a_txt = (tr["answer"] if tr is not None and "answer" in tr.keys() else "") or ""
+            fb_id = app.db.add_feedback(
+                payload.trace_id,
+                payload.rating,
+                comment=payload.comment,
+                session_id=payload.session_id,
+                question=q_txt,
+                answer=a_txt,
+            )
+            app.db.audit(
+                "feedback",
+                f"trace={payload.trace_id[:12]} rating={'+1' if payload.rating > 0 else '-1'}"
+                + (f" comment={payload.comment[:60]!r}" if payload.comment.strip() else ""),
+            )
+            summary = app.db.feedback_summary()
+        return {"ok": True, "id": fb_id, "summary": summary}
 
     @api.get("/api/user/docs/{doc_id}/preview")
     def preview_document_page(
@@ -696,15 +840,15 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
         session_id: str = Query(default=""),
         q: str = Query(default=""),
     ) -> dict[str, Any]:
-        app = runtime.get_app()
-        doc = app.db.get_document(doc_id)
-        if doc is None or not doc["active"]:
-            raise HTTPException(status_code=404, detail="Không tìm thấy văn bản.")
-        if doc["kind"] == "personal" and (not session_id or doc["session_id"] != session_id):
-            raise HTTPException(status_code=403, detail="Không có quyền xem trước tài liệu của phiên khác.")
-        total_pages = app.db.get_doc_page_count(doc_id)
-        clamped_page = max(1, min(page, total_pages))
-        rows = app.db.get_page_chunks(doc_id, clamped_page)
+        with runtime.use_app() as app:
+            doc = app.db.get_document(doc_id)
+            if doc is None or not doc["active"]:
+                raise HTTPException(status_code=404, detail="Không tìm thấy văn bản.")
+            if doc["kind"] == "personal" and (not session_id or doc["session_id"] != session_id):
+                raise HTTPException(status_code=403, detail="Không có quyền xem trước tài liệu của phiên khác.")
+            total_pages = app.db.get_doc_page_count(doc_id)
+            clamped_page = max(1, min(page, total_pages))
+            rows = app.db.get_page_chunks(doc_id, clamped_page)
         qs = f"?session_id={session_id}" if doc["kind"] == "personal" else ""
         return {
             "doc_id": doc_id,
@@ -743,22 +887,24 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
         if len(raw) > 25 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="Tệp vượt quá giới hạn 25 MB.")
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_path = Path(tmpdir) / fname
-            tmp_path.write_bytes(raw)
-            with runtime.lock:
-                app = runtime.app
-                try:
-                    res = ingest_file(
-                        tmp_path,
-                        app.db,
-                        app.vault,
-                        kind="personal",
-                        session_id=session_id,
-                        title=Path(fname).stem,
-                    )
-                except (UnsupportedFileError, VaultLockedError) as exc:
-                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+        def _do_personal_ingest():
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_path = Path(tmpdir) / fname
+                tmp_path.write_bytes(raw)
+                with runtime.use_app() as app:
+                    try:
+                        return ingest_file(
+                            tmp_path,
+                            app.db,
+                            app.vault,
+                            kind="personal",
+                            session_id=session_id,
+                            title=Path(fname).stem,
+                        )
+                    except (UnsupportedFileError, VaultLockedError) as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        res = await run_in_threadpool(_do_personal_ingest)
         return {
             "doc_id": res.doc_id,
             "title": res.title,
@@ -772,11 +918,12 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
 
     @api.get("/api/chat/files")
     def student_list_session_files(session_id: str = Query(...)) -> dict[str, Any]:
-        rows = runtime.get_app().db.conn.execute(
-            "SELECT id, title, path, doc_type, created_at FROM documents "
-            "WHERE active = 1 AND kind = 'personal' AND session_id = ? ORDER BY id DESC",
-            (session_id,),
-        ).fetchall()
+        with runtime.use_app() as app:
+            rows = app.db.conn.execute(
+                "SELECT id, title, path, doc_type, created_at FROM documents "
+                "WHERE active = 1 AND kind = 'personal' AND session_id = ? ORDER BY id DESC",
+                (session_id,),
+            ).fetchall()
         return {
             "files": [
                 {
@@ -792,27 +939,28 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
 
     @api.post("/api/chat/reset")
     def student_reset_session(payload: SessionResetRequest) -> dict[str, Any]:
-        deactivated = runtime.get_app().orchestrator.end_session(payload.session_id)
+        with runtime.use_app() as app:
+            deactivated = app.orchestrator.end_session(payload.session_id)
         return {"ok": True, "deactivated_personal_docs": deactivated}
 
     @api.get("/api/user/docs/{doc_id}/download")
     def download_document(doc_id: int, session_id: str = Query(default="")) -> Response:
-        app = runtime.get_app()
-        doc = app.db.get_document(doc_id)
-        if doc is None or not doc["active"]:
-            raise HTTPException(status_code=404, detail="Không tìm thấy văn bản.")
-        if doc["kind"] == "personal":
-            if not session_id or doc["session_id"] != session_id:
-                raise HTTPException(status_code=403, detail="Không có quyền truy cập tài liệu phiên khác.")
-            if not doc["vault_file"]:
-                raise HTTPException(status_code=404, detail="Tệp đã bị vô hiệu hóa.")
-            data = app.vault.get(doc["vault_file"])
-            fname = f"{doc['title']}{Path(doc['path']).suffix}"
-            return StreamingResponse(
-                io.BytesIO(data),
-                media_type="application/octet-stream",
-                headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(fname)}"},
-            )
+        with runtime.use_app() as app:
+            doc = app.db.get_document(doc_id)
+            if doc is None or not doc["active"]:
+                raise HTTPException(status_code=404, detail="Không tìm thấy văn bản.")
+            if doc["kind"] == "personal":
+                if not session_id or doc["session_id"] != session_id:
+                    raise HTTPException(status_code=403, detail="Không có quyền truy cập tài liệu phiên khác.")
+                if not doc["vault_file"]:
+                    raise HTTPException(status_code=404, detail="Tệp đã bị vô hiệu hóa.")
+                data = app.vault.get(doc["vault_file"])
+                fname = f"{doc['title']}{Path(doc['path']).suffix}"
+                return StreamingResponse(
+                    io.BytesIO(data),
+                    media_type="application/octet-stream",
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(fname)}"},
+                )
         p = Path(doc["path"])
         if not p.exists():
             fname_fallback = str(doc["path"]).replace("\\", "/").rsplit("/", 1)[-1]
@@ -829,7 +977,8 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
         ip = _client_ip(request)
         ok_rl, retry_s = runtime.login_limiter.allow(ip)
         if not ok_rl:
-            runtime.get_app().db.audit("admin_login_rate_limited", f"blocked brute-force login from ip={ip}")
+            with runtime.use_app() as app:
+                app.db.audit("admin_login_rate_limited", f"blocked brute-force login from ip={ip}")
             raise HTTPException(
                 status_code=429,
                 detail=f"Quá nhiều lần đăng nhập sai. Vui lòng thử lại sau {retry_s} giây.",
@@ -861,50 +1010,55 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
     # ---- Admin: Overview & Settings (MVP 6 Pillars + .env sync) --------------------------------
     @api.get("/api/admin/overview")
     def admin_overview(_: str = Depends(require_admin)) -> dict[str, Any]:
-        with runtime.lock:
-            app = runtime.app
-            cfg = Settings()
+        cfg = Settings()
+        provider_keys = {
+            "groq": bool(resolve_api_key("groq")),
+            "gemini": bool(resolve_api_key("gemini")),
+        }
+        with runtime.use_app() as app:
             active_backend = app.settings.llm_backend
             active_model = getattr(app.orchestrator.reasoner, "model", cfg.llm_model)
-            provider_keys = {
-                "groq": bool(resolve_api_key("groq")),
-                "gemini": bool(resolve_api_key("gemini")),
-            }
-            if active_backend in ("gemini", "groq"):
-                ok_llm = True
-                backups = [p.upper() for p, ok in provider_keys.items() if ok and p != active_backend]
-                backup_note = f" · Dự phòng: {', '.join(backups)}" if backups else ""
-                llm_msg = f"Cloud API sẵn sàng ({active_backend}: {active_model}){backup_note}"
-            elif cfg.llm_backend == "ollama":
-                ok_llm, llm_msg = ollama_status(cfg.llm_model, cfg.ollama_url, timeout=1.5)
-            else:
-                ok_llm, llm_msg = True, "Chế độ trích xuất nguyên văn Offline (0 LLM)"
             docs = app.db.list_documents()
             chunks_row = app.db.conn.execute(
                 "SELECT COUNT(*) AS cnt, COUNT(DISTINCT page) AS pages FROM chunks"
             ).fetchone()
-            facts_cnt = len(app.db.all_facts())
-            traces = app.db.conn.execute("SELECT path, latency_ms FROM traces").fetchall()
+            facts_cnt = int(
+                app.db.conn.execute(
+                    "SELECT COUNT(*) FROM facts f JOIN documents d ON d.id = f.doc_id "
+                    "WHERE d.active = 1 AND d.session_id IS NULL"
+                ).fetchone()[0]
+            )
+            t_stats = app.db.trace_stats()
             audit_cnt = app.db.conn.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
             kg_counts = KnowledgeGraph(app.db).counts()
+            data_dir_str = str(app.settings.data_dir)
 
-            total_t = len(traces)
-            s1_t = sum(1 for t in traces if t["path"] == "S1")
-            s2_t = sum(1 for t in traces if t["path"] == "S2")
-            blk_t = sum(1 for t in traces if t["path"] == "BLOCKED")
-            lats = [float(t["latency_ms"]) for t in traces]
-            p50 = round(statistics.median(lats), 1) if lats else 0.0
+        if active_backend in ("gemini", "groq"):
+            ok_llm = True
+            backups = [p.upper() for p, ok in provider_keys.items() if ok and p != active_backend]
+            backup_note = f" · Dự phòng: {', '.join(backups)}" if backups else ""
+            llm_msg = f"Cloud API sẵn sàng ({active_backend}: {active_model}){backup_note}"
+        elif cfg.llm_backend == "ollama":
+            ok_llm, llm_msg = ollama_status(cfg.llm_model, cfg.ollama_url, timeout=1.5)
+        else:
+            ok_llm, llm_msg = True, "Chế độ trích xuất nguyên văn Offline (0 LLM)"
 
-            eval_summary = None
-            summary_path = EVAL_RESULTS_DIR / "summary.json"
-            if summary_path.exists():
-                try:
-                    raw_eval = json.loads(summary_path.read_text(encoding="utf-8"))
-                    eval_summary = next((x for x in raw_eval if x.get("system") == "s1_s2_ours"), raw_eval[0] if raw_eval else None)
-                except Exception:
-                    eval_summary = None
+        total_t = int(t_stats["total"])
+        s1_t = int(t_stats["s1"])
+        s2_t = int(t_stats["s2"])
+        blk_t = int(t_stats["blocked"])
+        p50 = float(t_stats["p50_ms"])
 
-            contacts_cnt = len(load_official_contacts())
+        eval_summary = None
+        summary_path = EVAL_RESULTS_DIR / "summary.json"
+        if summary_path.exists():
+            try:
+                raw_eval = json.loads(summary_path.read_text(encoding="utf-8"))
+                eval_summary = next((x for x in raw_eval if x.get("system") == "s1_s2_ours"), raw_eval[0] if raw_eval else None)
+            except Exception:
+                eval_summary = None
+
+        contacts_cnt = len(load_official_contacts())
 
         return {
             "pillars": {
@@ -968,7 +1122,7 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
             },
             "provider_models": PROVIDER_MODELS,
             "provider_keys": provider_keys,
-            "data_dir": str(app.settings.data_dir),
+            "data_dir": data_dir_str,
         }
 
     @api.post("/api/admin/settings")
@@ -997,7 +1151,7 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
             updates["QUYCHENEU_MEMORY_TURNS"] = str(max(1, min(20, payload.memory_turns)))
         if payload.grounding in {"auto", "lexical", "combined", "embedding", "nli", "hybrid"}:
             updates["QUYCHENEU_GROUNDING"] = payload.grounding
-        if payload.grounding_policy in {"trim", "abstain"}:
+        if payload.grounding_policy in {"trim", "abstain", "adaptive"}:
             updates["QUYCHENEU_GROUNDING_POLICY"] = payload.grounding_policy
         if payload.tau_grounding is not None:
             updates["QUYCHENEU_TAU_GROUNDING"] = str(max(0.0, min(1.0, payload.tau_grounding)))
@@ -1009,10 +1163,11 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
         if not updates:
             raise HTTPException(status_code=400, detail="Không có tham số hợp lệ để cập nhật.")
 
-        env_path = save_env_updates(updates)
-        runtime.reload()
-        with runtime.lock:
-            runtime.app.db.audit("admin_settings", f"updated {', '.join(sorted(updates.keys()))} in .env")
+        with runtime.admin_write_lock:
+            env_path = save_env_updates(updates)
+            runtime.reload()
+            with runtime.use_app() as app:
+                app.db.audit("admin_settings", f"updated {', '.join(sorted(updates.keys()))} in .env")
         return {"ok": True, "updated": sorted(updates.keys()), "env_file": str(env_path)}
 
     # ---- Admin: Documents CRUD (synced to evals/data/demo_docs/library & manifest.json) --------
@@ -1022,8 +1177,7 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
         status: str = Query(default=""),
         _: str = Depends(require_admin),
     ) -> dict[str, Any]:
-        with runtime.lock:
-            app = runtime.app
+        with runtime.use_app() as app:
             rows = app.db.conn.execute(
                 "SELECT d.*, "
                 "(SELECT COUNT(*) FROM chunks c WHERE c.doc_id = d.id) AS chunk_count, "
@@ -1096,79 +1250,81 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
         if not raw:
             raise HTTPException(status_code=400, detail="Tệp tải lên đang rỗng.")
 
-        dest_dir = DEMO_DOCS_DIR / "library"
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest_file = dest_dir / fname
-        dest_file.write_bytes(raw)
-        register_in_manifest(dest_file, DEMO_DOCS_DIR, course=course, kind="library")
+        def _do_admin_upload() -> dict[str, Any]:
+            dest_dir = DEMO_DOCS_DIR / "library"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest_file = dest_dir / fname
+            dest_file.write_bytes(raw)
+            register_in_manifest(dest_file, DEMO_DOCS_DIR, course=course, kind="library")
 
-        stem = dest_file.stem
-        has_custom_meta = any(
-            v.strip()
-            for v in (doc_number, issued_date, effective_date, audience, cohort_from, cohort_to, validity_status, relation_type, related_doc)
-        )
-        if has_custom_meta:
-            base_vm = extract_version_metadata(stem)
-            custom_vm = VersionMetadata(
-                doc_number=doc_number.strip() or base_vm.doc_number,
-                issued_date=issued_date.strip() or base_vm.issued_date,
-                effective_date=effective_date.strip() or issued_date.strip() or base_vm.effective_date,
-                audience=audience.strip() or base_vm.audience,
-                cohort_from=int(cohort_from) if cohort_from.strip().isdigit() else base_vm.cohort_from,
-                cohort_to=int(cohort_to) if cohort_to.strip().isdigit() else base_vm.cohort_to,
-                validity_status=validity_status.strip() or base_vm.validity_status,
-                relation_type=relation_type.strip() or base_vm.relation_type,
-                related_doc=related_doc.strip() or base_vm.related_doc,
-                note=base_vm.note,
+            stem = dest_file.stem
+            has_custom_meta = any(
+                v.strip()
+                for v in (doc_number, issued_date, effective_date, audience, cohort_from, cohort_to, validity_status, relation_type, related_doc)
             )
-            save_version_override(stem, custom_vm)
+            if has_custom_meta:
+                base_vm = extract_version_metadata(stem)
+                custom_vm = VersionMetadata(
+                    doc_number=doc_number.strip() or base_vm.doc_number,
+                    issued_date=issued_date.strip() or base_vm.issued_date,
+                    effective_date=effective_date.strip() or issued_date.strip() or base_vm.effective_date,
+                    audience=audience.strip() or base_vm.audience,
+                    cohort_from=int(cohort_from) if cohort_from.strip().isdigit() else base_vm.cohort_from,
+                    cohort_to=int(cohort_to) if cohort_to.strip().isdigit() else base_vm.cohort_to,
+                    validity_status=validity_status.strip() or base_vm.validity_status,
+                    relation_type=relation_type.strip() or base_vm.relation_type,
+                    related_doc=related_doc.strip() or base_vm.related_doc,
+                    note=base_vm.note,
+                )
+                save_version_override(stem, custom_vm)
 
-        with runtime.lock:
-            app = runtime.app
-            if replace_existing:
-                existing_rows = app.db.conn.execute(
-                    "SELECT id FROM documents WHERE title = ? AND kind = 'library'", (stem,)
-                ).fetchall()
-                for er in existing_rows:
-                    app.db.delete_document(er["id"])
-            try:
-                res = ingest_file(dest_file, app.db, app.vault, course=course, kind="library")
-            except (UnsupportedFileError, VaultLockedError) as exc:
-                unregister_from_manifest(fname, DEMO_DOCS_DIR, kind="library")
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-            # Mirror into sibling `.quycheneu/data` DB if running in demo mode
-            data_db = DEMO_DIR.parent / "data"
-            if runtime.demo and (data_db / "quycheneu.db").exists() and runtime.override_data_dir is None:
-                try:
-                    mirror = build_app(Settings(data_dir=data_db, passphrase=DEMO_PASSPHRASE))
-                    for er in mirror.db.conn.execute(
+            with runtime.admin_write_lock, runtime.use_app() as app:
+                if replace_existing:
+                    existing_rows = app.db.conn.execute(
                         "SELECT id FROM documents WHERE title = ? AND kind = 'library'", (stem,)
-                    ).fetchall():
-                        mirror.db.delete_document(er["id"])
-                    ingest_file(dest_file, mirror.db, mirror.vault, course=course, kind="library")
-                    mirror.db.close()
-                except Exception:
-                    pass
+                    ).fetchall()
+                    for er in existing_rows:
+                        app.db.delete_document(er["id"])
+                try:
+                    res = ingest_file(dest_file, app.db, app.vault, course=course, kind="library")
+                except (UnsupportedFileError, VaultLockedError) as exc:
+                    unregister_from_manifest(fname, DEMO_DOCS_DIR, kind="library")
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-            max_p = app.db.conn.execute(
-                "SELECT MAX(page) FROM chunks WHERE doc_id = ?", (res.doc_id,)
-            ).fetchone()[0] or 1
-            contact_scan = inspect_document_contacts(parse(dest_file))
-            app.db.audit("admin_upload", f"uploaded {fname} -> {res.chunks} chunks, {max_p} pages, {res.facts} facts")
+                # Mirror into sibling `.quycheneu/data` DB if running in demo mode
+                data_db = DEMO_DIR.parent / "data"
+                if runtime.demo and (data_db / "quycheneu.db").exists() and runtime.override_data_dir is None:
+                    try:
+                        mirror = build_app(Settings(data_dir=data_db, passphrase=DEMO_PASSPHRASE))
+                        for er in mirror.db.conn.execute(
+                            "SELECT id FROM documents WHERE title = ? AND kind = 'library'", (stem,)
+                        ).fetchall():
+                            mirror.db.delete_document(er["id"])
+                        ingest_file(dest_file, mirror.db, mirror.vault, course=course, kind="library")
+                        mirror.db.close()
+                    except Exception:
+                        pass
 
-        return {
-            "ok": True,
-            "doc_id": res.doc_id,
-            "title": res.title,
-            "filename": fname,
-            "chunks": res.chunks,
-            "pages": max_p,
-            "facts": res.facts,
-            "duplicate": res.duplicate,
-            "saved_to_repo": str(dest_file.relative_to(REPO_ROOT)),
-            "contact_scan": contact_scan,
-        }
+                max_p = app.db.conn.execute(
+                    "SELECT MAX(page) FROM chunks WHERE doc_id = ?", (res.doc_id,)
+                ).fetchone()[0] or 1
+                contact_scan = inspect_document_contacts(parse(dest_file))
+                app.db.audit("admin_upload", f"uploaded {fname} -> {res.chunks} chunks, {max_p} pages, {res.facts} facts")
+
+            return {
+                "ok": True,
+                "doc_id": res.doc_id,
+                "title": res.title,
+                "filename": fname,
+                "chunks": res.chunks,
+                "pages": max_p,
+                "facts": res.facts,
+                "duplicate": res.duplicate,
+                "saved_to_repo": str(dest_file.relative_to(REPO_ROOT)),
+                "contact_scan": contact_scan,
+            }
+
+        return await run_in_threadpool(_do_admin_upload)
 
     def _resolve_library_file(doc_row) -> Path:
         p = Path(doc_row["path"])
@@ -1181,12 +1337,12 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
 
     @api.get("/api/admin/documents/{doc_id}/contacts-scan")
     def admin_scan_document_contacts(doc_id: int, _: str = Depends(require_admin)) -> dict[str, Any]:
-        with runtime.lock:
-            doc = runtime.app.db.get_document(doc_id)
+        with runtime.use_app() as app:
+            doc = app.db.get_document(doc_id)
             if doc is None or not doc["active"]:
                 raise HTTPException(status_code=404, detail="Không tìm thấy văn bản.")
             file_path = _resolve_library_file(doc)
-            scan = inspect_document_contacts(parse(file_path))
+        scan = inspect_document_contacts(parse(file_path))
         return {
             "doc_id": doc_id,
             "title": doc["title"],
@@ -1206,8 +1362,7 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
         p_contacts = default_contacts_path()
         items = json.loads(p_contacts.read_text(encoding="utf-8")) if p_contacts.exists() else []
 
-        with runtime.lock:
-            app = runtime.app
+        with runtime.admin_write_lock, runtime.use_app() as app:
             doc = app.db.get_document(doc_id)
             if doc is None or not doc["active"]:
                 raise HTTPException(status_code=404, detail="Không tìm thấy văn bản.")
@@ -1290,8 +1445,7 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
     def admin_update_doc_metadata(
         doc_id: int, payload: DocMetadataRequest, _: str = Depends(require_admin)
     ) -> dict[str, Any]:
-        with runtime.lock:
-            app = runtime.app
+        with runtime.admin_write_lock, runtime.use_app() as app:
             doc = app.db.get_document(doc_id)
             if doc is None:
                 raise HTTPException(status_code=404, detail="Không tìm thấy văn bản.")
@@ -1326,8 +1480,7 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
 
     @api.delete("/api/admin/documents/{doc_id}")
     def admin_delete_document(doc_id: int, _: str = Depends(require_admin)) -> dict[str, Any]:
-        with runtime.lock:
-            app = runtime.app
+        with runtime.admin_write_lock, runtime.use_app() as app:
             doc = app.db.get_document(doc_id)
             if doc is None:
                 raise HTTPException(status_code=404, detail="Không tìm thấy văn bản.")
@@ -1342,11 +1495,11 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
 
     @api.post("/api/admin/documents/reindex")
     def admin_reindex_documents(_: str = Depends(require_admin)) -> dict[str, Any]:
-        with runtime.lock:
-            app = runtime.app
+        with runtime.admin_write_lock, runtime.use_app() as app:
             # Preserve traces and audit history while rebuilding library documents cleanly
-            app.db.conn.execute("DELETE FROM documents WHERE kind = 'library'")
-            app.db.conn.commit()
+            with app.db._write_lock:
+                app.db.conn.execute("DELETE FROM documents WHERE kind = 'library'")
+                app.db.conn.commit()
             results = load_manifest(DEMO_DOCS_DIR, app)
             pages = app.db.conn.execute("SELECT COUNT(DISTINCT page) FROM chunks").fetchone()[0]
             app.db.audit("admin_reindex", f"re-indexed {len(results)} library documents ({pages} distinct pages)")
@@ -1361,8 +1514,8 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
         intent_filter: str = Query(default=""),
         _: str = Depends(require_admin),
     ) -> dict[str, Any]:
-        with runtime.lock:
-            rows = runtime.app.db.conn.execute(
+        with runtime.use_app() as app:
+            rows = app.db.conn.execute(
                 "SELECT * FROM traces ORDER BY ts DESC LIMIT ?", (limit * 3,)
             ).fetchall()
         s_low = search.strip().lower()
@@ -1405,37 +1558,47 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
 
     @api.get("/api/admin/traces/export.csv")
     def admin_export_traces_csv(_: str = Depends(require_admin)) -> StreamingResponse:
-        with runtime.lock:
-            rows = runtime.app.db.conn.execute(
-                "SELECT trace_id, ts, path, intent, confidence, latency_ms, llm_calls, llm_tokens, question "
-                "FROM traces ORDER BY ts DESC"
-            ).fetchall()
-        buf = io.StringIO()
-        buf.write("\ufeff")  # UTF-8 BOM for clean Vietnamese display in Excel
-        writer = csv.writer(buf)
-        writer.writerow(["trace_id", "time", "path", "intent", "confidence", "latency_ms", "llm_calls", "llm_tokens", "question"])
-        for r in rows:
-            writer.writerow([
-                r["trace_id"],
-                _fmt_ts(r["ts"]),
-                r["path"],
-                r["intent"],
-                round(float(r["confidence"]), 3),
-                round(float(r["latency_ms"]), 1),
-                r["llm_calls"],
-                r["llm_tokens"],
-                r["question"],
-            ])
+        def _csv_stream():
+            with runtime.use_app() as app:
+                cur = app.db.conn.execute(
+                    "SELECT trace_id, ts, path, intent, confidence, latency_ms, llm_calls, llm_tokens, question "
+                    "FROM traces ORDER BY ts DESC"
+                )
+                buf = io.StringIO()
+                buf.write("\ufeff")  # UTF-8 BOM for clean Vietnamese display in Excel
+                writer = csv.writer(buf)
+                writer.writerow(["trace_id", "time", "path", "intent", "confidence", "latency_ms", "llm_calls", "llm_tokens", "question"])
+                yield buf.getvalue().encode("utf-8")
+                while True:
+                    batch = cur.fetchmany(250)
+                    if not batch:
+                        break
+                    chunk_buf = io.StringIO()
+                    chunk_writer = csv.writer(chunk_buf)
+                    for r in batch:
+                        chunk_writer.writerow([
+                            r["trace_id"],
+                            _fmt_ts(r["ts"]),
+                            r["path"],
+                            r["intent"],
+                            round(float(r["confidence"]), 3),
+                            round(float(r["latency_ms"]), 1),
+                            r["llm_calls"],
+                            r["llm_tokens"],
+                            r["question"],
+                        ])
+                    yield chunk_buf.getvalue().encode("utf-8")
+
         return StreamingResponse(
-            iter([buf.getvalue().encode("utf-8")]),
+            _csv_stream(),
             media_type="text/csv; charset=utf-8",
             headers={"Content-Disposition": "attachment; filename=quycheneu_lich_su_cau_hoi.csv"},
         )
 
     @api.get("/api/admin/traces/{trace_id}")
     def admin_trace_detail(trace_id: str, _: str = Depends(require_admin)) -> dict[str, Any]:
-        with runtime.lock:
-            r = runtime.app.db.get_trace(trace_id)
+        with runtime.use_app() as app:
+            r = app.db.get_trace(trace_id)
         if r is None:
             raise HTTPException(status_code=404, detail="Không tìm thấy mã trace.")
         return {
@@ -1453,7 +1616,8 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
 
     @api.get("/api/admin/audit")
     def admin_audit(limit: int = Query(default=100, ge=1, le=500), _: str = Depends(require_admin)) -> dict[str, Any]:
-        rows = runtime.get_app().db.audit_log(limit)
+        with runtime.use_app() as app:
+            rows = app.db.audit_log(limit)
         return {
             "events": [
                 {"id": r["id"], "time": _fmt_ts(r["ts"]), "action": r["action"], "detail": r["detail"]}
@@ -1464,9 +1628,9 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
     # ---- Admin: Knowledge Gap Analytics & Data Flywheel (👍/👎, IDK, G2-trimmed -> qa.jsonl) ----
     @api.get("/api/admin/knowledge-gaps")
     def admin_knowledge_gaps(limit: int = Query(default=60, ge=1, le=200), _: str = Depends(require_admin)) -> dict[str, Any]:
-        app = runtime.get_app()
-        fb_summary = app.db.feedback_summary()
-        gaps = app.db.list_knowledge_gaps(limit=limit)
+        with runtime.use_app() as app:
+            fb_summary = app.db.feedback_summary()
+            gaps = app.db.list_knowledge_gaps(limit=limit)
         qa_items = _read_jsonl(EVAL_DATA_DIR / "qa.jsonl")
         existing_qs = {str(it.get("question", "")).strip().lower() for it in qa_items}
         for g in gaps:
@@ -1524,10 +1688,11 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
             "\n".join(json.dumps(it, ensure_ascii=False) for it in items) + "\n",
             encoding="utf-8",
         )
-        runtime.get_app().db.audit(
-            "admin_promote_gap",
-            f"promoted trace={payload.trace_id[:12]} -> qa.jsonl id={item_id}",
-        )
+        with runtime.use_app() as app:
+            app.db.audit(
+                "admin_promote_gap",
+                f"promoted trace={payload.trace_id[:12]} -> qa.jsonl id={item_id}",
+            )
         return {"ok": True, "item": entry, "total": len(items)}
 
     @api.post("/api/admin/sessions/cleanup")
@@ -1536,7 +1701,8 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
         _: str = Depends(require_admin),
     ) -> dict[str, Any]:
         res = runtime.cleanup_orphaned_sessions(max_idle_hours=max_idle_hours)
-        active = runtime.get_app().db.list_active_personal_sessions()
+        with runtime.use_app() as app:
+            active = app.db.list_active_personal_sessions()
         return {
             "ok": True,
             **res,
@@ -1658,11 +1824,11 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
     @api.get("/api/admin/guardrails")
     def admin_guardrails(_: str = Depends(require_admin)) -> dict[str, Any]:
         cfg = Settings()
-        with runtime.lock:
-            blocked_rows = runtime.app.db.conn.execute(
+        with runtime.use_app() as app:
+            blocked_rows = app.db.conn.execute(
                 "SELECT trace_id, ts, question, steps FROM traces WHERE path = 'BLOCKED' ORDER BY ts DESC LIMIT 30"
             ).fetchall()
-            session_rows = runtime.app.db.conn.execute(
+            session_rows = app.db.conn.execute(
                 "SELECT id, ts, action, detail FROM audit WHERE action IN ('session_end', 'fetch') ORDER BY id DESC LIMIT 30"
             ).fetchall()
         contacts = [
@@ -1709,8 +1875,8 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
 
     @api.post("/api/admin/guardrails/test")
     def admin_test_guardrails(payload: GuardrailTestRequest, _: str = Depends(require_admin)) -> dict[str, Any]:
-        with runtime.lock:
-            engine = runtime.app.orchestrator.engine
+        with runtime.use_app() as app:
+            engine = app.orchestrator.engine
         v_input = check_input(payload.text, engine)
         pii_found = find_pii(payload.text, include_official=False)
         cleaned, v_pii = check_pii(payload.text, payload.question or payload.text)
@@ -1759,8 +1925,8 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
         }
         items.append(new_item)
         saved = save_official_contacts(items, p)
-        with runtime.lock:
-            runtime.app.db.audit("admin_contacts", f"added official unit '{new_item['unit']}' to official_contacts.json")
+        with runtime.use_app() as app:
+            app.db.audit("admin_contacts", f"added official unit '{new_item['unit']}' to official_contacts.json")
         return {"ok": True, "contact": new_item, "total": len(items), "file": str(saved.relative_to(REPO_ROOT))}
 
     @api.delete("/api/admin/contacts/{index}")
@@ -1771,8 +1937,8 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Không tìm thấy đơn vị cần xóa.")
         removed = items.pop(index)
         save_official_contacts(items, p)
-        with runtime.lock:
-            runtime.app.db.audit("admin_contacts", f"deleted official unit '{removed.get('unit')}' from official_contacts.json")
+        with runtime.use_app() as app:
+            app.db.audit("admin_contacts", f"deleted official unit '{removed.get('unit')}' from official_contacts.json")
         return {"ok": True, "deleted": removed.get("unit"), "total": len(items)}
 
     # ---- Admin: Live User Guide editor (updates docs/USER_GUIDE.md directly) -------------------
@@ -1785,8 +1951,8 @@ def create_app(*, demo: bool = True, data_dir: Path | None = None) -> FastAPI:
     def admin_update_guide(payload: GuideUpdateRequest, _: str = Depends(require_admin)) -> dict[str, Any]:
         USER_GUIDE_PATH.parent.mkdir(parents=True, exist_ok=True)
         USER_GUIDE_PATH.write_text(payload.content.rstrip() + "\n", encoding="utf-8")
-        with runtime.lock:
-            runtime.app.db.audit("admin_guide", "updated docs/USER_GUIDE.md from Admin Portal")
+        with runtime.use_app() as app:
+            app.db.audit("admin_guide", "updated docs/USER_GUIDE.md from Admin Portal")
         return {"ok": True, "file": str(USER_GUIDE_PATH.relative_to(REPO_ROOT))}
 
     return api

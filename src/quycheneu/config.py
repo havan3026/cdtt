@@ -117,8 +117,13 @@ class Settings:
     grounding: str = field(default_factory=lambda: _env("GROUNDING", "auto"))
     # Hybrid Search: "auto" (uses dense vectors when built/available), "on" (auto-build), or "off" (dual FTS5 only).
     hybrid_search: str = field(default_factory=lambda: _env("HYBRID_SEARCH", "auto"))
-    # Multilingual Vietnamese-capable ML models (used by Hybrid Search, G2 grounding, and learned routers)
+    # Stage-2 Cross-Encoder Reranker: "auto" (runs when installed & vectors/ML active), "on", or "off".
+    reranker: str = field(default_factory=lambda: _env("RERANKER", "auto"))
+    # Multilingual Vietnamese-capable ML models (used by Hybrid Search, Reranker, G2 grounding, and learned routers)
     embed_model: str = field(default_factory=lambda: _env("EMBED_MODEL", "intfloat/multilingual-e5-small"))
+    rerank_model: str = field(
+        default_factory=lambda: _env("RERANK_MODEL", "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1")
+    )
     nli_model: str = field(default_factory=lambda: _env("NLI_MODEL", "MoritzLaurer/mDeBERTa-v3-base-mnli-xnli"))
     # Threshold for the rule; empty = the rule's default (lexical 0.6, embedding 0.6, nli 0.5).
     grounding_threshold: float | None = field(

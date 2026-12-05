@@ -100,6 +100,11 @@ def ingest_file(path: Path, db: Database, vault: Vault, *, course: str | None = 
     v_status = doc_row["validity_status"] if doc_row else "active"
     chunks = chunk_with_topics(pages)
     db.add_chunks(doc_id, chunks)
+    if (
+        db.hybrid_search in ("on", "1", "true", "yes")
+        or (db.hybrid_search == "auto" and db.vector_index.is_available() and db.vector_index.indexed_count() > 0)
+    ):
+        db.build_vector_index(session_id=eff_session)
     facts = extract_facts(pages, kind=kind, validity_status=v_status)
     db.add_facts(doc_id, facts)
     # Chỉ cập nhật Knowledge Graph dùng chung cho tài liệu không gắn phiên để tránh rò rỉ giữa các phiên

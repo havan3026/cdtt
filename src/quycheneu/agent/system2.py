@@ -19,7 +19,7 @@ from quycheneu.graph import KnowledgeGraph
 from quycheneu.guardrails import filter_chunks, is_abstention_text, split_answer
 from quycheneu.guardrails.pii import email_addresses
 from quycheneu.library import detect_semester
-from quycheneu.llm.base import Reasoner
+from quycheneu.llm.base import Reasoner, get_last_fallback
 from quycheneu.observability import Tracer
 from quycheneu.storage import Database
 from quycheneu.types import Chunk, Fact, GuardVerdict
@@ -80,6 +80,63 @@ class Draft:
     chunks: list[Chunk]
     citations: list[str]
     verdicts: list[GuardVerdict] = field(default_factory=list)
+    streamed: bool = False
+
+
+class _GuardedSentenceStreamer:
+    """Buffer streamed LLM deltas until sentence boundaries, emitting only grounded & PII-redacted sentences.
+
+    Restores live progressive streaming (low TTFT) even when guardrails are enabled, while guaranteeing
+    that ungrounded hallucinations, unverified emails, and private PII never leak into SSE token events.
+    """
+
+    def __init__(self, on_token, sources: list[Chunk], grounder, threshold: float):
+        from quycheneu.decision.grounding import Grounder
+
+        self.on_token = on_token
+        self.sources = sources
+        self.threshold = threshold
+        self.fast_grounder = (
+            grounder
+            if getattr(grounder, "rule", "lexical") == "lexical"
+            else Grounder(rule="lexical", thresholds={"lexical": threshold})
+        )
+        self._buf = ""
+        self.emitted = 0
+
+    def _try_emit(self, sentence: str) -> None:
+        from quycheneu.guardrails import IDK, ground_answer
+        from quycheneu.guardrails.pii import redact
+
+        sent = sentence.strip()
+        if not sent:
+            return
+        g = ground_answer(sent, self.sources, self.fast_grounder, policy="trim", threshold=self.threshold)
+        if not g.verdict.passed or not g.text.strip() or g.text.strip() == IDK:
+            return
+        safe = redact(g.text.strip())
+        if not safe:
+            return
+        prefix = " " if self.emitted > 0 else ""
+        self.emitted += 1
+        self.on_token(prefix + safe)
+
+    def push(self, delta: str) -> None:
+        from quycheneu.decision.grounding import sentence_spans
+
+        if not delta:
+            return
+        self._buf += delta
+        spans = sentence_spans(self._buf)
+        if len(spans) >= 2:
+            for completed in spans[:-1]:
+                self._try_emit(completed)
+            self._buf = spans[-1]
+
+    def flush(self) -> None:
+        if self._buf.strip():
+            self._try_emit(self._buf)
+            self._buf = ""
 
 
 def detect_course(question: str, courses: list[str]) -> str | None:
@@ -276,6 +333,8 @@ class AgentState(TypedDict, total=False):
     session_id: str | None
     cohort: int | None
     on_token: object
+    stream_grounder: object
+    stream_threshold: float
     skip_if_top_ids: tuple[int, ...] | None
     retry_from: list[Chunk] | None
     extra_chunks: list[Chunk] | None
@@ -290,6 +349,7 @@ class AgentState(TypedDict, total=False):
     chunks: list[Chunk]
     verdicts: list[GuardVerdict]
     text: str
+    streamed: bool
 
 
 class System2Agent:
@@ -327,19 +387,23 @@ class System2Agent:
 
     def run(self, question: str, tracer: Tracer, *, intent: str = "other", widen: bool = False,
             history: str = "", session_id: str | None = None,
-             cohort: int | None = None, on_token=None,
-             skip_if_top_ids: tuple[int, ...] | None = None,
-             retry_from: list[Chunk] | None = None,
+            cohort: int | None = None, on_token=None,
+            stream_grounder=None, stream_threshold: float = 0.5,
+            skip_if_top_ids: tuple[int, ...] | None = None,
+            retry_from: list[Chunk] | None = None,
             extra_chunks: list[Chunk] | None = None) -> Draft:
         out = self.graph.invoke({"question": question, "intent": intent, "widen": widen,
                                  "history": history, "session_id": session_id,
                                  "cohort": cohort, "on_token": on_token,
+                                 "stream_grounder": stream_grounder,
+                                 "stream_threshold": stream_threshold,
                                  "skip_if_top_ids": skip_if_top_ids,
                                  "retry_from": retry_from,
                                  "extra_chunks": extra_chunks,
                                  "tracer": tracer})
         chunks, text = out["chunks"], out["text"]
-        return Draft(text=text, chunks=chunks, citations=cited_refs(text, chunks), verdicts=out["verdicts"])
+        return Draft(text=text, chunks=chunks, citations=cited_refs(text, chunks),
+                     verdicts=out["verdicts"], streamed=bool(out.get("streamed", False)))
 
     # ---- nodes -------------------------------------------------------------------------------
     def _plan(self, s: AgentState) -> AgentState:
@@ -415,11 +479,13 @@ class System2Agent:
                 with s["tracer"].span(f"s2.tool.{tool}", query=base_q, **filters) as span:
                     hits = self.db.search(base_q, k=per_k, session_id=session_id, cohort=c_target, **filters)
                     if not doc_numbers:
-                        # Reserve room for a cohort-bound provision and keep the general search as well.
-                        scoped = self.db.search(base_q, k=1, session_id=session_id, cohort=c_target,
+                        # Prefer cohort-bound regulation hits (including cross-referenced clauses like Điều 14)
+                        # and backfill any remaining slots with general search results.
+                        scoped = self.db.search(base_q, k=per_k, session_id=session_id, cohort=c_target,
                                                 cohort_scoped=True, **filters)
                         if scoped:
-                            hits = (scoped + [chunk for chunk in hits if chunk.id != scoped[0].id])[:per_k]
+                            scoped_ids = {chunk.id for chunk in scoped}
+                            hits = (scoped + [chunk for chunk in hits if chunk.id not in scoped_ids])[:per_k]
                     span["detail"] = f"'{base_q}' [{c_label}] → {len(hits)} hits"
                 per_cohort.append(hits)
             for position in range(max(map(len, per_cohort))):
@@ -512,15 +578,23 @@ class System2Agent:
 
         history = s.get("history", "")
         on_token = s.get("on_token")
+        stream_grounder = s.get("stream_grounder")
+        stream_threshold = float(s.get("stream_threshold", 0.5))
         skip_ids = s.get("skip_if_top_ids")
         source_view = getattr(self.reasoner, "answer_sources", None)
         sources = source_view(s["question"], s["chunks"]) if source_view else s["chunks"]
-        with s["tracer"].span("s2.answer", sources=len(s["chunks"])) as span:
+        streamer = (
+            _GuardedSentenceStreamer(on_token, sources, stream_grounder, stream_threshold)
+            if (on_token is not None and stream_grounder is not None and sources)
+            else None
+        )
+        eff_on_token = streamer.push if streamer is not None else on_token
+        with s["tracer"].span("s2.answer", sources=len(sources)) as span:
             if skip_ids is not None:
                 doc_ids = tuple(c.id for c in s["chunks"] if c.id > -100)[: len(skip_ids)]
                 if doc_ids and doc_ids == skip_ids:
                     span["detail"] = "skipped redundant LLM call (same top sources)"
-                    return {"text": IDK}
+                    return {"text": IDK, "chunks": sources, "streamed": False}
             if (previous := s.get("retry_from")) is not None:
                 previous_text = {(chunk.id, chunk.text) for chunk in previous}
                 terms = set(content_tokens_ascii(s["question"]))
@@ -530,25 +604,34 @@ class System2Agent:
                     for chunk in sources
                 ):
                     span["detail"] = "skipped retry (no new relevant excerpt in the answer prompt)"
-                    return {"text": IDK, "chunks": sources}
+                    return {"text": IDK, "chunks": sources, "streamed": False}
             kwargs: dict = {}
             if history:
                 kwargs["history"] = history
-            if on_token is not None:
-                kwargs["on_token"] = on_token
+            if eff_on_token is not None:
+                kwargs["on_token"] = eff_on_token
+            if source_view is not None:
+                kwargs["prepared"] = True
             try:
-                text = self.reasoner.answer(s["question"], s["chunks"], **kwargs)
+                text = self.reasoner.answer(s["question"], sources, **kwargs)
             except TypeError:
-                # Backward compatibility for custom/mock reasoners that don't accept `on_token`
-                kwargs.pop("on_token", None)
-                text = self.reasoner.answer(s["question"], s["chunks"], **kwargs)
-            fallback = getattr(self.reasoner, "last_fallback", "")
+                kwargs.pop("prepared", None)
+                try:
+                    text = self.reasoner.answer(s["question"], sources, **kwargs)
+                except TypeError:
+                    # Backward compatibility for custom/mock reasoners that don't accept `on_token`
+                    kwargs.pop("on_token", None)
+                    text = self.reasoner.answer(s["question"], sources, **kwargs)
+            if streamer is not None:
+                streamer.flush()
+            fallback = get_last_fallback(self.reasoner)
             span["detail"] = (
-                f"{len(s['chunks'])} sources"
+                f"{len(sources)} sources"
                 + (" (+memory)" if history else "")
                 + (f" [fallback offline: {fallback}]" if fallback else "")
             )
-        return {"text": text, "chunks": sources}
+        streamed = (streamer.emitted > 0) if streamer is not None else (on_token is not None)
+        return {"text": text, "chunks": sources, "streamed": streamed}
 
     def plain_rag(self, question: str, tracer: Tracer, *, history: str = "",
                   session_id: str | None = None) -> Draft:

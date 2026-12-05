@@ -11,4 +11,4 @@ import os
 from quycheneu.web.server import create_app
 
 _use_demo = os.environ.get("QUYCHENEU_DEMO", "1").strip().lower() not in ("0", "false", "no")
-app = create_app(demo=_use_demo)
+app = create_app(demo=_use_demo, defer_init=True)

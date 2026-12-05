@@ -10,9 +10,15 @@ import sqlite3
 import threading
 import time
 import unicodedata
+import weakref
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from quycheneu.storage.reranker import (
+    DEFAULT_RERANK_MODEL,
+    CrossEncoderReranker,
+    format_candidate_for_rerank,
+)
 from quycheneu.storage.vectors import DEFAULT_EMBED_MODEL, VectorIndex, rrf_fuse
 from quycheneu.types import Chunk, Fact
 
@@ -139,6 +145,10 @@ _CONTINUATION_START_RE = re.compile(
     r"^(?:[a-zđ]\)|[-*•+]|\(\d+\)|\d+\.\s|TT:\s*\d+|STT:\s*\d+)",
     re.IGNORECASE,
 )
+_INTRA_DOC_XREF_RE = re.compile(
+    r"(?:khoản\s+(\d+)\s+)?Điều\s+(\d+)\s+của\s+(?:Quy\s+chế|Quy\s+định)\s+này",
+    re.IGNORECASE,
+)
 STOPWORDS = frozenset({
     "a", "an", "the", "of", "to", "in", "on", "for", "and", "or", "is", "are", "was", "were", "be",
     "been", "my", "me", "i", "you", "your", "what", "which", "who", "whom", "when", "where", "why",
@@ -217,6 +227,9 @@ class Database:
         hybrid_search: str = "auto",
         embed_model: str = DEFAULT_EMBED_MODEL,
         embedder: Callable[[Sequence[str], bool], Sequence[Sequence[float]]] | None = None,
+        reranker_mode: str = "auto",
+        rerank_model: str = DEFAULT_RERANK_MODEL,
+        reranker: Callable[[str, Sequence[str]], Sequence[float]] | None = None,
     ):
         self.path = str(path)
         self._is_memory = self.path == ":memory:"
@@ -225,8 +238,10 @@ class Database:
         self._write_lock = threading.RLock()
         self._conn_lock = threading.Lock()
         self._local = threading.local()
-        self._all_conns: list[sqlite3.Connection] = []
+        # Track (weakref to owning Thread, sqlite3.Connection) so dead ephemeral threads' connections are reaped.
+        self._all_conns: dict[int, tuple[weakref.ref[threading.Thread] | None, sqlite3.Connection]] = {}
         self._mem_conn: sqlite3.Connection | None = None
+        self._kg_schema_ready = False
 
         init_conn = self._open_connection()
         if self._is_memory:
@@ -238,6 +253,23 @@ class Database:
             self._migrate()
         self.hybrid_search = (hybrid_search or "auto").strip().lower()
         self.vector_index = VectorIndex(self, model=embed_model, embedder=embedder)
+        self.reranker_mode = (reranker_mode or "auto").strip().lower()
+        self.reranker = CrossEncoderReranker(model=rerank_model, scorer=reranker)
+
+    def _reap_dead_connections_locked(self) -> list[sqlite3.Connection]:
+        """Collect connections belonging to threads that have already exited (must hold `_conn_lock`)."""
+        dead_conns: list[sqlite3.Connection] = []
+        dead_keys: list[int] = []
+        for tid, (tref, conn) in self._all_conns.items():
+            if tref is None:
+                continue
+            thr = tref()
+            if thr is None or not thr.is_alive():
+                dead_keys.append(tid)
+                dead_conns.append(conn)
+        for tid in dead_keys:
+            self._all_conns.pop(tid, None)
+        return dead_conns
 
     def _open_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, check_same_thread=False, timeout=15.0)
@@ -247,9 +279,53 @@ class Database:
         if not self._is_memory:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
+        cur_thread = threading.current_thread()
+        tid = cur_thread.ident or id(cur_thread)
+        tref: weakref.ref[threading.Thread] | None = None if self._is_memory else weakref.ref(cur_thread)
+        dead_conns: list[sqlite3.Connection] = []
         with self._conn_lock:
-            self._all_conns.append(conn)
+            dead_conns = self._reap_dead_connections_locked()
+            prev = self._all_conns.get(tid)
+            if prev is not None and prev[1] is not conn and not self._is_memory:
+                dead_conns.append(prev[1])
+            self._all_conns[tid] = (tref, conn)
+        for old in dead_conns:
+            try:
+                old.close()
+            except Exception:
+                pass
         return conn
+
+    def close_thread_conn(self) -> None:
+        """Close and unregister the current thread's SQLite connection (prevents FD/RAM leaks in short-lived threads)."""
+        if self._is_memory:
+            return
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            self._local.conn = None
+        cur_thread = threading.current_thread()
+        tid = cur_thread.ident or id(cur_thread)
+        with self._conn_lock:
+            entry = self._all_conns.pop(tid, None)
+            if conn is None and entry is not None:
+                conn = entry[1]
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def active_connection_count(self) -> int:
+        """Return count of currently tracked live SQLite connections (reaping exited threads first)."""
+        with self._conn_lock:
+            dead = self._reap_dead_connections_locked()
+            count = len(self._all_conns)
+        for old in dead:
+            try:
+                old.close()
+            except Exception:
+                pass
+        return count
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -266,7 +342,7 @@ class Database:
     def close(self) -> None:
         """Close all thread-local SQLite connections cleanly (important on Windows to avoid WinError 32)."""
         with self._conn_lock:
-            conns = list(self._all_conns)
+            conns = [c for _, c in self._all_conns.values()]
             self._all_conns.clear()
         self._local = threading.local()
         self._mem_conn = None
@@ -302,6 +378,19 @@ class Database:
             cols = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
             if column not in cols:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+
+        # Ensure query/join/sort indexes exist on both new and pre-existing databases.
+        for idx_sql in (
+            "CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id, id)",
+            "CREATE INDEX IF NOT EXISTS idx_chunks_doc_page ON chunks(doc_id, page)",
+            "CREATE INDEX IF NOT EXISTS idx_facts_doc_id ON facts(doc_id)",
+            "CREATE INDEX IF NOT EXISTS idx_documents_active_scope ON documents(active, kind, session_id)",
+            "CREATE INDEX IF NOT EXISTS idx_documents_doc_number ON documents(doc_number)",
+            "CREATE INDEX IF NOT EXISTS idx_traces_ts ON traces(ts DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_traces_path_ts ON traces(path, ts DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_audit_action_id ON audit(action, id DESC)",
+        ):
+            self.conn.execute(idx_sql)
 
         # Ensure diacritic-free FTS5 index exists and backfill any pre-existing rows cleanly.
         missing_ascii = self.conn.execute(
@@ -505,6 +594,46 @@ class Database:
             return self.vector_index.indexed_count() > 0
         return self.vector_index.indexed_count() > 0
 
+    def _should_use_reranker(self) -> bool:
+        if self.reranker_mode in ("off", "0", "false", "no"):
+            return False
+        if not self.reranker.is_available():
+            return False
+        if self.reranker_mode in ("on", "1", "true", "yes") or self.reranker._scorer is not None:
+            return True
+        # "auto": activate automatically whenever dense vectors are built/active (real ML mode)
+        return self._should_use_vectors()
+
+    def _prepend_parent_article_context(self, r: sqlite3.Row, body_text: str) -> str:
+        """Attach concise parent-article heading & colon lead-in when `r` is a mid-article child chunk.
+
+        Preserves legal document hierarchy (Điều → Khoản → Điểm) even when a sub-clause chunk
+        (e.g. `c) Bị ốm, thai sản...` or `đ) Trình độ năm thứ năm...`) is retrieved without its parent chunk.
+        """
+        topic = (r["topic"] or "").strip()
+        if not topic or not topic.startswith("Điều "):
+            return body_text
+        stripped = body_text.lstrip()
+        if not stripped or stripped.startswith("Điều "):
+            return body_text
+        prefix_lines: list[str] = []
+        if topic.lower() not in stripped[:220].lower():
+            prefix_lines.append(topic)
+        # If child chunk begins with a list marker (a), b), c), đ), -), pull the parent colon lead-in if short.
+        if re.match(r"^(?:[a-zđ]\)|\-|\•)\s+", stripped, re.IGNORECASE):
+            first_row = self.conn.execute(
+                "SELECT id, text FROM chunks WHERE doc_id = ? AND topic = ? ORDER BY id LIMIT 1",
+                (r["doc_id"], topic),
+            ).fetchone()
+            if first_row is not None and int(first_row["id"]) != int(r["id"]):
+                p_lines = [ln.strip() for ln in (first_row["text"] or "").splitlines() if ln.strip()]
+                lead_in = next((ln for ln in reversed(p_lines) if ln.endswith(":")), "")
+                if lead_in and len(lead_in) <= 240 and lead_in.lower() not in stripped[:280].lower():
+                    prefix_lines.append(lead_in)
+        if not prefix_lines:
+            return body_text
+        return "\n".join(prefix_lines) + "\n" + body_text
+
     def _expand_continuation_text(self, r: sqlite3.Row, *, max_total_chars: int = 1450) -> tuple[str, int | None]:
         """Expand chunk `r` with its adjacent chunk when `r` ends on a colon/semicolon lead-in,
         or when the immediately following same-page chunk is a short orphan effective-date clause
@@ -533,7 +662,10 @@ class Database:
             and "hiệu lực" in nxt_text.lower()
             and len(base_text) + len(nxt_text) + 2 <= max_total_chars
         )
-        same_provision = nxt["page"] == r["page"] and nxt["topic"] == r["topic"]
+        same_provision = (
+            (nxt["page"] == r["page"] and nxt["topic"] == r["topic"])
+            or (nxt["page"] == r["page"] + 1 and bool(r["topic"]) and nxt["topic"] == r["topic"])
+        )
         if not (is_orphan_effective_clause or (same_provision and (ends_colon or ends_semi))):
             return r["text"], None
 
@@ -863,16 +995,28 @@ class Database:
                 '"trở lại học tiếp"', '"ít nhất một tuần"', '"phòng 211"',
             ])
         is_exam_absence = (
-            any(k in q_ascii_lower for k in ("di thi", "du thi", "buoi thi", "ky thi", "bo thi", "vang thi", "hoan thi", "cuoi ky"))
-            and any(
-                k in q_ascii_lower
-                for k in (
-                    "tai nan", "xe tong", "dam xe", "gay chan", "gay tay", "om", "benh",
-                    "nhap vien", "cap cuu", "khong di thi", "khong the di thi", "khong thi",
-                    "vang", "hoan", "bat kha khang", "ly do", "thi bu",
+            any(k in q_ascii_lower for k in ("di thi", "du thi", "buoi thi", "ky thi", "bo thi", "vang thi", "hoan thi", "cuoi ky", "cuoi ki", "hom thi", "ngay thi", "phong thi"))
+            and (
+                any(
+                    k in q_ascii_lower
+                    for k in (
+                        "tai nan", "xe tong", "dam xe", "gay chan", "gay tay", "chan thuong", "om", "benh",
+                        "nhap vien", "nam vien", "cap cuu", "phau thuat", "sot cao",
+                        "khong di thi", "khong the di thi", "khong thi", "khong den phong thi",
+                        "vang", "hoan", "bat kha khang", "ly do", "thi bu",
+                    )
                 )
+                or bool(re.search(r"\b(?:di\s+mo|phai\s+mo|mo\s+cap\s+cuu|mo\s+ruot\s+thua)\b", q_ascii_lower))
             )
         )
+        is_exam_elig = False
+        is_study_leave = False
+        is_turnitin = any(k in q_ascii_lower for k in ("turnitin", "dao van", "trung lap", "liem chinh"))
+        if is_turnitin:
+            _add_expansions([
+                '"mức độ trùng lặp"', '"trên 25%"', '"liêm chính học thuật"',
+                '"đạo văn"', '"turnitin"', '"khóa luận/chuyên đề tốt nghiệp"',
+            ])
         if is_exam_absence:
             _add_expansions([
                 '"hoãn thi"', '"thi bổ sung"', '"vắng mặt trong buổi thi"', '"lý do chính đáng"',
@@ -880,10 +1024,27 @@ class Database:
             ])
         elif (
             (
-                any(k in q_ascii_lower for k in ("tai nan", "xe tong", "dam xe", "gay chan", "gay tay", "nam vien", "nhap vien", "dieu tri dai ngay", "om nang"))
+                any(
+                    k in q_ascii_lower
+                    for k in (
+                        "tai nan", "xe tong", "dam xe", "gay chan", "gay tay", "chan thuong",
+                        "nam vien", "nhap vien", "cap cuu", "phau thuat", "mo ruot thua",
+                        "dieu tri dai ngay", "dieu tri lau dai", "dieu tri thoi gian dai",
+                        "om nang", "benh nang", "benh hiem ngheo", "xuat huyet", "ung thu", "dot quy", "tai bien",
+                    )
+                )
+                or bool(
+                    re.search(
+                        r"\b(?:di\s+mo|phai\s+mo|mo\s+cap\s+cuu|mo\s+o\s+bung"
+                        r"|khong(?:\s+the)?\s+(?:di hoc|den truong|len lop|theo hoc|hoc tiep)"
+                        r"|tam\s+(?:nghi|dung|ngung)\s+hoc"
+                        r"|nghi\s+(?:dai ngay|mot thoi gian|1 ky|mot ky|1 nam|mot nam))\b",
+                        q_ascii_lower,
+                    )
+                )
                 or (
-                    any(k in q_ascii_lower for k in ("nghi hoc", "xin nghi", "duoc nghi", "tam dung", "bao luu"))
-                    and any(k in q_ascii_lower for k in ("suc khoe", "bi benh", "benh", "bi om", "om ", "phau thuat", "dieu tri", "tam ly", "tram cam", "ly do ca nhan", "gia dinh"))
+                    any(k in q_ascii_lower for k in ("nghi hoc", "xin nghi", "duoc nghi", "tam dung", "tam ngung", "bao luu", "khong den truong", "khong di hoc", "khong len lop"))
+                    and any(k in q_ascii_lower for k in ("suc khoe", "bi benh", "benh", "bi om", "om ", "phau thuat", "dieu tri", "chua benh", "tam ly", "tram cam", "ly do ca nhan", "viec rieng", "gia dinh"))
                 )
                 or any(k in q_ascii_lower for k in ("xin nghi hoc", "duoc nghi hoc", "muon nghi hoc"))
             )
@@ -892,6 +1053,7 @@ class Database:
                 for k in ("may buoi", "vai buoi", "chuyen can", "cam thi", "nghi han", "bo hoc han", "tuyen sinh", "trung tuyen", "thi sinh", "ky luat")
             )
         ):
+            is_study_leave = True
             _add_expansions([
                 '"bị ốm, thai sản hoặc tai nạn"', '"bị ốm"', '"nghỉ học tạm thời"',
                 '"tạm dừng học tập theo yêu cầu"', '"bảo lưu kết quả đã học"', '"bảo lưu"',
@@ -913,6 +1075,7 @@ class Database:
                 and any(k in q_ascii_lower for k in ("di thi", "du thi", "cuoi ky", "cuoi ki", "ket thuc hoc phan", "cam thi", "duoc thi"))
             )
         ):
+            is_exam_elig = True
             _add_expansions([
                 '"được dự thi kết thúc học phần"', '"điểm chuyên cần đạt từ 5 điểm trở lên"',
                 '"đề cương chi tiết học phần"', '"điều kiện thi kết thúc học phần"',
@@ -1046,7 +1209,8 @@ class Database:
                 weights.append(0.35)
             if dense_ids:
                 ranked_lists.append(dense_ids)
-                weights.append(0.85)
+                # Adaptive dense weight: strong semantic rescue when FTS recall is sparse, balanced when FTS is rich.
+                weights.append(0.55 if len(fts_ids) >= k else 1.1)
         else:
             if ascii_ids:
                 ranked_lists.append(ascii_ids)
@@ -1216,9 +1380,82 @@ class Database:
             # Slightly demote the compiled 32-procedure summary table (`2. final 22.3.2023`) so it
             # doesn't crowd out the cleaner standalone procedure sheets or primary regulations in top 2.
             dup_table_pen = -0.006 if (r["title"] or "").lower().startswith("2. final 22.3.2023") else 0.0
-            return rrf + title_bonus + bm_bonus + cohort_bonus + dup_table_pen
+            intent_bonus = 0.0
+            if is_exam_absence:
+                t_low = (r["title"] or "").lower()
+                txt_low = (r["text"] or "").lower()
+                if "hoãn thi" in t_low or "thi bổ sung" in t_low:
+                    intent_bonus += 0.012
+                elif "vắng mặt trong buổi thi" in txt_low or "nội dung: hoãn thi" in txt_low:
+                    intent_bonus += 0.008
+                elif "xem lại kết quả bài thi" in txt_low or "công bố điểm học phần" in txt_low:
+                    intent_bonus -= 0.008
+            elif is_exam_elig:
+                txt_low = (r["text"] or "").lower()
+                if "được dự thi kết thúc học phần" in txt_low or "điều kiện thi kết thúc học phần" in txt_low:
+                    intent_bonus += 0.009
+                elif "điểm đánh giá quá trình" in txt_low and "điểm chuyên cần" in txt_low:
+                    intent_bonus += 0.008
+                elif "thang điểm chữ" in txt_low and "dự thi" not in txt_low:
+                    intent_bonus -= 0.007
+            elif is_study_leave:
+                t_low = (r["title"] or "").lower()
+                txt_low = (r["text"] or "").lower()
+                if "nghỉ học tạm thời" in txt_low and ("bị ốm" in txt_low or "phòng 211" in txt_low):
+                    intent_bonus += 0.008
+                elif (
+                    ("qd_111" in t_low and any(k in txt_low for k in ("kỷ luật", "hình phạt tù", "tái phạm", "buộc thôi học")))
+                    or ("bị buộc thôi học nếu" in txt_low and "nghỉ học tạm thời" not in txt_low[:160])
+                ):
+                    intent_bonus -= 0.015
+            if "chuyen diem" in q_ascii_lower and any(k in q_ascii_lower for k in ("tuong duong", "chuyen nganh")):
+                txt_low = (r["text"] or "").lower()
+                if "nội dung tương đương" in txt_low and "75%" in txt_low:
+                    intent_bonus += 0.008
+            if "xet tot nghiep" in q_ascii_lower and any(k in q_ascii_lower for k in ("chung chi", "chuan dau ra", "ielts", "toeic", "tham tra")):
+                txt_low = (r["text"] or "").lower()
+                if "được xét và công nhận tốt nghiệp" in txt_low or "mặc định xét tốt nghiệp" in txt_low:
+                    intent_bonus += 0.012
+            if is_turnitin:
+                t_low = (r["title"] or "").lower()
+                txt_low = (r["text"] or "").lower()
+                if "1786" in t_low:
+                    if "trên 25%" in txt_low and "đạo văn" in txt_low:
+                        intent_bonus += 0.014
+                    elif "khóa luận/chuyên đề tốt nghiệp" in txt_low and "25%" in txt_low:
+                        intent_bonus += 0.010
+                    elif "phần mềm turnitin" in txt_low and "30 từ" in txt_low:
+                        intent_bonus += 0.006
+                    elif "đạt yêu cầu" in txt_low and "25%" not in txt_low and not any(k in q_ascii_lower for k in ("thac si", "tien si", "nghien cuu sinh", "sau dai hoc")):
+                        intent_bonus -= 0.006
+            return rrf + title_bonus + bm_bonus + cohort_bonus + dup_table_pen + intent_bonus
 
         ranked = sorted(rows, key=lambda r: (_version_tier(r), _audience_penalty(r), -_combined_score(r)))
+
+        # Stage-2 Cross-Encoder Reranking over top candidates (keeps strict version & audience tiers intact)
+        ce_by_id: dict[int, float] = {}
+        if self._should_use_reranker() and len(ranked) >= 3:
+            rerank_n = min(len(ranked), max(15, k * 3), 16)
+            top_cands = ranked[:rerank_n]
+            passages = [
+                format_candidate_for_rerank(
+                    r["title"], r["topic"], r["text"], doc_number=r["doc_number"], query=query, max_chars=520
+                )
+                for r in top_cands
+            ]
+            ce_scores = self.reranker.score(query, passages)
+            if len(ce_scores) == len(top_cands):
+                ce_by_id = {int(r["id"]): float(sc) for r, sc in zip(top_cands, ce_scores)}
+                top_cands = sorted(
+                    top_cands,
+                    key=lambda r: (
+                        _version_tier(r),
+                        _audience_penalty(r),
+                        -(_combined_score(r) + 0.028 * ce_by_id.get(int(r["id"]), 0.0)),
+                    ),
+                )
+                ranked = top_cands + ranked[rerank_n:]
+
         picked = ranked[:k]
 
         # Co-retrieve amending document if an 'amended' document (e.g. QĐ 2081 -> QĐ 554) was picked
@@ -1252,8 +1489,9 @@ class Database:
                 merged_into[nxt_id] = r
 
         def _row_score(r: sqlite3.Row) -> float:
+            total = _combined_score(r) + 0.028 * ce_by_id.get(int(r["id"]), 0.0)
             return (
-                round(_combined_score(r) * 1000.0, 4)
+                round(total * 1000.0, 4)
                 + (100.0 if _version_tier(r) == 0 else 0.0)
                 + (50.0 if _audience_penalty(r) == 0 else 0.0)
             )
@@ -1285,8 +1523,71 @@ class Database:
                     if len(final_picked) == k:
                         break
 
+        # Follow intra-document legal cross-references in top hits (e.g. Điều 18 khoản 5
+        # "được quy định tại khoản 2 Điều 14 của Quy chế này" -> pull Điều 14 khoản 2 table from same doc).
+        def _resolve_intra_doc_xref(parent_row: sqlite3.Row) -> sqlite3.Row | None:
+            txt = expanded_texts.get(parent_row["id"], parent_row["text"])
+            txt_low = txt.lower()
+            for m in _INTRA_DOC_XREF_RE.finditer(txt):
+                clause_num, art_num = m.group(1), m.group(2)
+                if not art_num:
+                    continue
+                # Skip following Điều 14 graduation-scale xref if parent chunk already lists the scale inline
+                # (e.g. QD_712 p.20 already contains "cụ thể: từ 3,60 ... 2,49", unlike QD_368 p.18).
+                if art_num == "14" and "3,60" in txt_low and "2,49" in txt_low:
+                    continue
+                art_prefix = f"Điều {art_num}."
+                art_prefix_sp = f"Điều {art_num} "
+                # Skip if this article is already represented in final_picked for the same document.
+                if any(
+                    fp["doc_id"] == parent_row["doc_id"]
+                    and (fp["topic"] or "").startswith((art_prefix, art_prefix_sp))
+                    for fp in final_picked
+                ):
+                    continue
+                cand_rows = self.conn.execute(
+                    f"{select_cols} FROM chunks c JOIN documents d ON d.id = c.doc_id "
+                    "WHERE c.doc_id = ? AND (c.topic LIKE ? OR c.topic LIKE ?) ORDER BY c.id",
+                    (parent_row["doc_id"], f"{art_prefix}%", f"{art_prefix_sp}%"),
+                ).fetchall()
+                if not cand_rows:
+                    continue
+                chosen = cand_rows[0]
+                if clause_num:
+                    clause_rx = re.compile(rf"(?:^|\n)\s*{re.escape(clause_num)}\.\s+")
+                    matched_clause = [cr for cr in cand_rows if clause_rx.search(cr["text"] or "")]
+                    if matched_clause:
+                        chosen = matched_clause[0]
+                if chosen["id"] not in seen_final:
+                    return chosen
+            return None
+
+        if final_picked:
+            xref_row = _resolve_intra_doc_xref(final_picked[0])
+            if xref_row is not None:
+                exp_x, _ = self._expand_continuation_text(xref_row)
+                expanded_texts[xref_row["id"]] = exp_x
+                seen_final.add(xref_row["id"])
+                # Prefer replacing a lower-ranked same-(doc_id, page) overlap chunk if present.
+                replace_idx: int | None = None
+                for idx in range(len(final_picked) - 1, 0, -1):
+                    if (
+                        final_picked[idx]["doc_id"] == final_picked[0]["doc_id"]
+                        and final_picked[idx]["page"] == final_picked[0]["page"]
+                    ):
+                        replace_idx = idx
+                        break
+                if replace_idx is not None:
+                    final_picked[replace_idx] = xref_row
+                elif len(final_picked) < k:
+                    final_picked.insert(1, xref_row)
+                elif len(final_picked) >= 2:
+                    final_picked.insert(1, xref_row)
+                    final_picked = final_picked[:k]
+
         def _format_chunk_text(r: sqlite3.Row) -> str:
             body_text = expanded_texts.get(r["id"], r["text"])
+            body_text = self._prepend_parent_article_context(r, body_text)
             c_from, c_to = r["cohort_from"], r["cohort_to"]
             doc_num = r["doc_number"] or r["title"]
             if c_from is not None and c_to is not None:
@@ -1335,17 +1636,22 @@ class Database:
             return []
         fts_tbl = "chunks_fts" if has_diac else "chunks_fts_ascii"
         match = " OR ".join(f'"{t}"' for t in dict.fromkeys(terms))
+        from quycheneu.versioning import QD_712_FIRST_COHORT
+
         rows = self.conn.execute(
             f"SELECT DISTINCT d.doc_number, d.title, d.cohort_from, d.cohort_to, d.validity_status "
             f"FROM {fts_tbl} JOIN chunks c ON c.id = {fts_tbl}.rowid JOIN documents d ON d.id = c.doc_id "
             f"WHERE {fts_tbl} MATCH ? AND d.active = 1 AND d.cohort_from IS NOT NULL "
-            f"AND d.validity_status IN ('active', 'cohort_bound') "
+            f"AND (d.validity_status IN ('active', 'cohort_bound') OR d.doc_number = '368/QĐ-ĐHKTQD') "
             f"AND d.relation_type IN ('replaces', 'replaced_by') "
             f"ORDER BY bm25({fts_tbl}) LIMIT 12",
             (match,),
         ).fetchall()
-        has_old = any((r["cohort_to"] or 99) < 63 for r in rows)
-        has_current = any((r["cohort_from"] or 0) >= 63 and r["validity_status"] == "active" for r in rows)
+        has_old = any((r["cohort_to"] or 99) < QD_712_FIRST_COHORT for r in rows)
+        has_current = any(
+            (r["cohort_from"] or 0) >= QD_712_FIRST_COHORT and r["validity_status"] == "active"
+            for r in rows
+        )
         if not (has_old and has_current):
             return []
         labels: list[str] = []
@@ -1429,6 +1735,66 @@ class Database:
 
     def recent_traces(self, limit: int = 20) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM traces ORDER BY ts DESC LIMIT ?", (limit,)).fetchall()
+
+    def trace_stats(self) -> dict[str, int | float]:
+        """Compute aggregate trace metrics in SQL without loading every trace row into Python RAM."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS total, "
+            "SUM(CASE WHEN path = 'S1' THEN 1 ELSE 0 END) AS s1, "
+            "SUM(CASE WHEN path = 'S2' THEN 1 ELSE 0 END) AS s2, "
+            "SUM(CASE WHEN path = 'BLOCKED' THEN 1 ELSE 0 END) AS blocked "
+            "FROM traces"
+        ).fetchone()
+        total = int(row["total"] or 0)
+        s1 = int(row["s1"] or 0)
+        s2 = int(row["s2"] or 0)
+        blocked = int(row["blocked"] or 0)
+        p50 = 0.0
+        if total > 0:
+            if total % 2 == 1:
+                med = self.conn.execute(
+                    "SELECT latency_ms FROM traces ORDER BY latency_ms LIMIT 1 OFFSET ?",
+                    (total // 2,),
+                ).fetchone()
+                p50 = round(float(med["latency_ms"]), 1) if med else 0.0
+            else:
+                meds = self.conn.execute(
+                    "SELECT latency_ms FROM traces ORDER BY latency_ms LIMIT 2 OFFSET ?",
+                    (total // 2 - 1,),
+                ).fetchall()
+                if meds:
+                    p50 = round(sum(float(r["latency_ms"]) for r in meds) / len(meds), 1)
+        return {"total": total, "s1": s1, "s2": s2, "blocked": blocked, "p50_ms": p50}
+
+    def prune_old_records(self, *, max_traces: int = 5000, max_audit: int = 10000,
+                          max_memory_idle_hours: float = 72.0) -> dict[str, int]:
+        """Bound unbounded growth of traces, audit logs, and stale chat-only memory_turns."""
+        removed_traces = 0
+        removed_audit = 0
+        removed_mem = 0
+        with self._write_lock:
+            if max_traces > 0:
+                cur = self.conn.execute(
+                    "DELETE FROM traces WHERE rowid NOT IN (SELECT rowid FROM traces ORDER BY ts DESC LIMIT ?)",
+                    (max_traces,),
+                )
+                removed_traces = max(0, cur.rowcount)
+            if max_audit > 0:
+                cur = self.conn.execute(
+                    "DELETE FROM audit WHERE id NOT IN (SELECT id FROM audit ORDER BY id DESC LIMIT ?)",
+                    (max_audit,),
+                )
+                removed_audit = max(0, cur.rowcount)
+            if max_memory_idle_hours > 0:
+                cutoff = time.time() - max_memory_idle_hours * 3600.0
+                cur = self.conn.execute(
+                    "DELETE FROM memory_turns WHERE session_id IN ("
+                    "SELECT session_id FROM memory_turns GROUP BY session_id HAVING MAX(ts) <= ?)",
+                    (cutoff,),
+                )
+                removed_mem = max(0, cur.rowcount)
+            self.conn.commit()
+        return {"traces": removed_traces, "audit": removed_audit, "memory_turns": removed_mem}
 
     # ---- audit -----------------------------------------------------------------------
     def audit(self, action: str, detail: str) -> None:

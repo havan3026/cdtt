@@ -12,12 +12,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+ARG INSTALL_ML=0
+
 COPY pyproject.toml README.md .env.example ./
 COPY src ./src
 COPY docs ./docs
 COPY evals ./evals
 
-RUN pip install --no-cache-dir -e ".[web]" \
+RUN if [ "$INSTALL_ML" = "1" ]; then pip install --no-cache-dir -e ".[web,ml]"; else pip install --no-cache-dir -e ".[web]"; fi \
     && quycheneu demo --reset \
     && touch /app/.env \
     && chmod -R a+rwx /app/.quycheneu /app/evals /app/docs /app/.env

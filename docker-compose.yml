@@ -8,14 +8,14 @@ services:
     env_file:
       - .env
     environment:
-      - QUYCHENEU_DATA_DIR=/app/.quycheneu/data
+      - QUYCHENEU_DATA_DIR=/app/.quycheneu/demo
       - QUYCHENEU_OLLAMA_URL=http://ollama:11434
     ports:
       - "${PORT:-7860}:${PORT:-7860}"
     volumes:
       - quycheneu_data:/app/.quycheneu
-      - ./docs:/app/docs:ro
-      - ./evals:/app/evals:ro
+      - ./docs:/app/docs
+      - ./evals:/app/evals
     depends_on:
       - ollama
     healthcheck:
@@ -29,12 +29,15 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 15s
+      start_period: 60s
 
   ollama:
     image: ollama/ollama:latest
     container_name: quycheneu-ollama
     restart: unless-stopped
+    environment:
+      - OLLAMA_NUM_PARALLEL=2
+      - OLLAMA_KEEP_ALIVE=10m
     ports:
       - "11434:11434"
     volumes:

@@ -143,8 +143,10 @@ def _quantity_passages(quantities: set[tuple[str, str]], evidence: list[str]) ->
     return [text for text in evidence if quantities <= _quantities(text)]
 
 
-def lexical_coverage(claim: str, evidence: list[str]) -> float:
-    if not compatible_constraints(claim, evidence):
+def lexical_coverage(claim: str, evidence: list[str], *, _constraints_ok: bool | None = None) -> float:
+    if _constraints_ok is None:
+        _constraints_ok = compatible_constraints(claim, evidence)
+    if not _constraints_ok:
         return 0.0
     claim_toks = norm_set(claim) - {t[:5] for t in _VI_CONNECTIVES}
     if not claim_toks:
@@ -166,7 +168,10 @@ def _cross_encoder(name: str):
         from sentence_transformers import CrossEncoder
     except ImportError as exc:
         raise MissingModelDependencyError('NLI grounding needs: pip install -e ".[ml]"') from exc
-    return CrossEncoder(name, device="cpu")
+    try:
+        return CrossEncoder(name, device="cpu", local_files_only=True)
+    except Exception:
+        return CrossEncoder(name, device="cpu")
 
 
 @lru_cache(maxsize=2)
@@ -175,7 +180,10 @@ def _embedder(name: str):
         from sentence_transformers import SentenceTransformer
     except ImportError as exc:
         raise MissingModelDependencyError('Embedding grounding needs: pip install -e ".[ml]"') from exc
-    return SentenceTransformer(name, device="cpu")
+    try:
+        return SentenceTransformer(name, device="cpu", local_files_only=True)
+    except Exception:
+        return SentenceTransformer(name, device="cpu")
 
 
 def nli_signals(claims: list[str], evidence: list[str], model: str = NLI_MODEL) -> list[dict]:
@@ -194,14 +202,28 @@ def nli_signals(claims: list[str], evidence: list[str], model: str = NLI_MODEL) 
     return out
 
 
+@lru_cache(maxsize=256)
+def _encode_evidence_cached(model: str, evidence_text: str):
+    """Cache sentence embeddings per evidence passage so repeated G2 checks don't re-encode on CPU."""
+    sents = split_sentences(evidence_text)
+    if not sents:
+        return None
+    emb = _embedder(model)
+    return emb.encode(format_for_embed(sents, model, is_query=False), normalize_embeddings=True, show_progress_bar=False)
+
+
 def embedding_similarity(claims: list[str], evidence: list[str], model: str = EMBED_MODEL) -> list[float]:
     """Per claim: cosine similarity to the most similar evidence sentence (multilingual/Vietnamese-aware)."""
-    sentences = [s for e in evidence for s in split_sentences(e)]
-    if not claims or not sentences:
+    if not claims or not evidence:
         return [0.0 for _ in claims]
+    import numpy as np
+
+    mats = [m for e in evidence if (m := _encode_evidence_cached(model, e)) is not None and len(m) > 0]
+    if not mats:
+        return [0.0 for _ in claims]
+    s = np.vstack(mats)
     emb = _embedder(model)
     c = emb.encode(format_for_embed(claims, model, is_query=True), normalize_embeddings=True, show_progress_bar=False)
-    s = emb.encode(format_for_embed(sentences, model, is_query=False), normalize_embeddings=True, show_progress_bar=False)
     return [float(x) for x in (c @ s.T).max(axis=1)]
 
 
@@ -226,10 +248,10 @@ class Grounder:
         return self.rule
 
     def signals(self, claims: list[str], evidence: list[str]) -> list[dict]:
-        sig = [{"lexical": lexical_coverage(c, evidence)} for c in claims]
-        if self.rule != "lexical":
-            for signal, claim in zip(sig, claims):
-                signal["constraints"] = compatible_constraints(claim, evidence)
+        sig: list[dict] = []
+        for c in claims:
+            ok = compatible_constraints(c, evidence)
+            sig.append({"constraints": ok, "lexical": lexical_coverage(c, evidence, _constraints_ok=ok)})
         if self.rule in ("nli", "hybrid"):
             for s, n in zip(sig, nli_signals(claims, evidence, self.nli_model)):
                 s.update(n)

@@ -147,9 +147,10 @@ class EmbeddingRouter(_RulesGuards):
     def save(self, path: Path) -> Path:
         np = _np()
         path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(path, W=self.W, b=self.b)
-        path.with_suffix(".json").write_text(
+        npz_path = path.with_suffix(".npz")
+        npz_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(npz_path, W=np.asarray(self.W, dtype=float), b=np.asarray(self.b, dtype=float))
+        npz_path.with_suffix(".json").write_text(
             json.dumps(
                 {"model": self.model, "labels": self.labels, "temperature": self.temperature,
                  "trained_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
@@ -158,16 +159,18 @@ class EmbeddingRouter(_RulesGuards):
             ),
             encoding="utf-8",
         )
-        return path
+        return npz_path
 
     @classmethod
     def load(cls, path: Path, embed=None) -> EmbeddingRouter:
         np = _np()
         path = Path(path)
-        meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+        npz_path = path.with_suffix(".npz")
+        meta = json.loads(npz_path.with_suffix(".json").read_text(encoding="utf-8"))
         r = cls(embed=embed, model=meta["model"])
-        data = np.load(path)
-        r.W, r.b, r.labels, r.temperature = data["W"], data["b"], meta["labels"], meta["temperature"]
+        with np.load(npz_path, allow_pickle=False) as data:
+            r.W, r.b = data["W"].copy(), data["b"].copy()
+        r.labels, r.temperature = meta["labels"], meta["temperature"]
         return r
 
 

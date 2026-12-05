@@ -16,6 +16,7 @@ import array
 import importlib.util
 import math
 import os
+import threading
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
@@ -100,7 +101,8 @@ class VectorIndex:
         self.db = db
         self.model = model
         self._embedder = embedder
-        self._cache_key: tuple[str, int, int] | None = None
+        self._lock = threading.RLock()
+        self._cache_key: tuple[str, int, int, int] | None = None
         self._cache_ids: list[int] = []
         self._cache_mat = None  # np.ndarray or list[array.array]
 
@@ -130,66 +132,70 @@ class VectorIndex:
         """Encode any active chunks missing an embedding for `self.model`. Returns count newly indexed."""
         if not self.is_available():
             return 0
-        rows = self.db.conn.execute(
-            "SELECT c.id, c.text, c.topic, d.title FROM chunks c "
-            "JOIN documents d ON d.id = c.doc_id "
-            "LEFT JOIN chunk_embeddings e ON e.chunk_id = c.id AND e.model = ? "
-            "WHERE e.chunk_id IS NULL AND d.active = 1 AND (d.session_id IS NULL OR d.session_id = ?) "
-            "ORDER BY c.id",
-            (self.model, session_id or ""),
-        ).fetchall()
-        if not rows:
-            return 0
+        with self._lock:
+            rows = self.db.conn.execute(
+                "SELECT c.id, c.text, c.topic, d.title, d.doc_number FROM chunks c "
+                "JOIN documents d ON d.id = c.doc_id "
+                "LEFT JOIN chunk_embeddings e ON e.chunk_id = c.id AND e.model = ? "
+                "WHERE e.chunk_id IS NULL AND d.active = 1 AND (d.session_id IS NULL OR d.session_id = ?) "
+                "ORDER BY c.id",
+                (self.model, session_id or ""),
+            ).fetchall()
+            if not rows:
+                return 0
 
-        inserted = 0
-        for start in range(0, len(rows), batch_size):
-            batch = rows[start : start + batch_size]
-            texts = [
-                f"{r['title'].replace('_', ' ')} | {r['topic'] or ''}\n{r['text']}".strip()
-                for r in batch
-            ]
-            vecs = self._embed(texts, is_query=False)
-            payload = []
-            for r, v in zip(batch, vecs):
-                blob, dim = encode_vector(v)
-                payload.append((r["id"], self.model, dim, blob))
-            self.db.conn.executemany(
-                "INSERT OR REPLACE INTO chunk_embeddings (chunk_id, model, dim, vec) VALUES (?, ?, ?, ?)",
-                payload,
-            )
-            inserted += len(payload)
-        self.db.conn.commit()
-        self._cache_key = None
-        return inserted
+            inserted = 0
+            for start in range(0, len(rows), batch_size):
+                batch = rows[start : start + batch_size]
+                texts = []
+                for r in batch:
+                    head_parts = [p for p in (r["doc_number"] or "", r["title"].replace("_", " "), r["topic"] or "") if p]
+                    texts.append(f"{' | '.join(head_parts)}\n{r['text']}".strip())
+                vecs = self._embed(texts, is_query=False)
+                payload = []
+                for r, v in zip(batch, vecs):
+                    blob, dim = encode_vector(v)
+                    payload.append((r["id"], self.model, dim, blob))
+                with self.db._write_lock:
+                    self.db.conn.executemany(
+                        "INSERT OR REPLACE INTO chunk_embeddings (chunk_id, model, dim, vec) VALUES (?, ?, ?, ?)",
+                        payload,
+                    )
+                    self.db.conn.commit()
+                inserted += len(payload)
+            self._cache_key = None
+            return inserted
 
     def _load_matrix(self) -> tuple[list[int], object]:
         stat = self.db.conn.execute(
-            "SELECT COUNT(*), COALESCE(MAX(chunk_id), 0) FROM chunk_embeddings WHERE model = ?",
+            "SELECT COUNT(*), COALESCE(MAX(chunk_id), 0), COALESCE(SUM(chunk_id), 0) "
+            "FROM chunk_embeddings WHERE model = ?",
             (self.model,),
         ).fetchone()
-        key = (self.model, int(stat[0]), int(stat[1]))
-        if key == self._cache_key and self._cache_mat is not None:
-            return self._cache_ids, self._cache_mat
+        key = (self.model, int(stat[0]), int(stat[1]), int(stat[2]))
+        with self._lock:
+            if key == self._cache_key and self._cache_mat is not None:
+                return self._cache_ids, self._cache_mat
 
-        rows = self.db.conn.execute(
-            "SELECT chunk_id, dim, vec FROM chunk_embeddings WHERE model = ? ORDER BY chunk_id",
-            (self.model,),
-        ).fetchall()
-        ids = [int(r["chunk_id"]) for r in rows]
-        if not rows:
-            self._cache_key, self._cache_ids, self._cache_mat = key, [], []
-            return ids, []
+            rows = self.db.conn.execute(
+                "SELECT chunk_id, dim, vec FROM chunk_embeddings WHERE model = ? ORDER BY chunk_id",
+                (self.model,),
+            ).fetchall()
+            ids = [int(r["chunk_id"]) for r in rows]
+            if not rows:
+                self._cache_key, self._cache_ids, self._cache_mat = key, [], []
+                return ids, []
 
-        if _has_numpy():
-            import numpy as np
+            if _has_numpy():
+                import numpy as np
 
-            dim = int(rows[0]["dim"])
-            mat = np.frombuffer(b"".join(r["vec"] for r in rows), dtype=np.float32).reshape(len(rows), dim)
-        else:
-            mat = [decode_vector(r["vec"]) for r in rows]
+                dim = int(rows[0]["dim"])
+                mat = np.frombuffer(b"".join(r["vec"] for r in rows), dtype=np.float32).reshape(len(rows), dim)
+            else:
+                mat = [decode_vector(r["vec"]) for r in rows]
 
-        self._cache_key, self._cache_ids, self._cache_mat = key, ids, mat
-        return ids, mat
+            self._cache_key, self._cache_ids, self._cache_mat = key, ids, mat
+            return ids, mat
 
     def search(
         self,
@@ -218,12 +224,27 @@ class VectorIndex:
             q_arr = np.asarray(q_norm, dtype=np.float32)
             if mat.shape[1] != q_arr.shape[0]:
                 return []
-            sims = mat @ q_arr
-            for cid, sc in zip(ids, sims.tolist()):
-                if allowed_ids is not None and cid not in allowed_ids:
-                    continue
-                if sc >= min_score:
-                    scored.append((cid, float(sc)))
+            if allowed_ids is not None:
+                idxs = [i for i, cid in enumerate(ids) if cid in allowed_ids]
+                if not idxs:
+                    return []
+                sub_mat = mat[idxs]
+                sims = sub_mat @ q_arr
+                sub_ids = [ids[i] for i in idxs]
+            else:
+                sims = mat @ q_arr
+                sub_ids = ids
+            mask = sims >= min_score
+            if not np.any(mask):
+                return []
+            valid_idx = np.flatnonzero(mask)
+            valid_sims = sims[valid_idx]
+            if len(valid_idx) > k:
+                top_local = np.argpartition(valid_sims, -k)[-k:]
+                order = top_local[np.argsort(-valid_sims[top_local])]
+            else:
+                order = np.argsort(-valid_sims)
+            return [(sub_ids[int(valid_idx[j])], float(valid_sims[j])) for j in order]
         else:
             for cid, vec in zip(ids, mat):
                 if allowed_ids is not None and cid not in allowed_ids:
